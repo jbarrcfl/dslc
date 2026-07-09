@@ -15,8 +15,8 @@ STATS=1
 Then — no parameters needed:
 
 ```bash
-dslc report.md                 # human-read output: lossless tier (judged recall 1.000)
-dslc --reader llm handoff.md   # LLM-destined output: aggressive tier (~49%, task-parity)
+dslc report.md            # level 1 (default, always on): lossless (judged recall 1.000)
+dslc --level 2 handoff.md # level 2: LLM-destined, ~49% (implies llm reader)
 cat notes.txt | dslc           # stdin works too
 ```
 

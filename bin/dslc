@@ -20,7 +20,10 @@ STATS=1
 FORCE=0
 INPUT=""
 
-# Config file: ~/.config/dslc/config (KEY=VALUE). Recognized: TIER, READER,
+LEVEL=""
+READER_EXPLICIT=0
+
+# Config file: ~/.config/dslc/config (KEY=VALUE). Recognized: LEVEL, TIER, READER,
 # MODEL, MIN_REDUCTION, LEXICON_FILE, EMIT_LEXICON, STATS. Env (DSLC_READER,
 # DSLC_MODEL) overrides config; flags override everything.
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dslc/config"
@@ -28,7 +31,7 @@ if [[ -r "$CONFIG" ]]; then
   while IFS='=' read -r k v; do
     [[ "$k" =~ ^[A-Z_]+$ ]] || continue
     case "$k" in
-      TIER|READER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
+      LEVEL|TIER|READER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
     esac
   done < "$CONFIG"
 fi
@@ -38,6 +41,8 @@ MODEL="${DSLC_MODEL:-$MODEL}"
 usage() {
   cat >&2 <<'EOF'
 usage: dslc [options] [FILE]           (reads stdin if no FILE)
+  --level 1|2                      1 = lossless (default, always on), 2 = LLM-destined
+                                   (--level 2 implies --reader llm unless reader given)
   --tier neutral|aggressive|auto   compression tier (default auto: reader-based)
   --reader human|llm               who consumes the output (default $DSLC_READER or human)
   --model "NAME"                   agy model (default Sonnet 4.6 Thinking)
@@ -52,8 +57,9 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --level) LEVEL="$2"; shift 2;;
     --tier) TIER="$2"; shift 2;;
-    --reader) READER="$2"; shift 2;;
+    --reader) READER="$2"; READER_EXPLICIT=1; shift 2;;
     --model) MODEL="$2"; shift 2;;
     --min-reduction) MIN_REDUCTION="$2"; shift 2;;
     --lexicon) LEXICON_FILE="$2"; shift 2;;
@@ -73,6 +79,15 @@ else
   TEXT="$(cat)"
 fi
 [[ -n "$TEXT" ]] || { echo "dslc: empty input" >&2; exit 1; }
+
+# Level interface (primary): 1 = lossless (neutral), 2 = LLM-destined (aggressive).
+# --level 2 implies an LLM reader unless --reader was given explicitly.
+case "$LEVEL" in
+  "" ) ;;
+  1 ) TIER="neutral";;
+  2 ) TIER="aggressive"; [[ $READER_EXPLICIT -eq 1 ]] || READER="llm";;
+  * ) echo "dslc: --level must be 1 or 2" >&2; exit 1;;
+esac
 
 if [[ "$TIER" == "auto" ]]; then
   if [[ "$READER" == "llm" ]]; then TIER="aggressive"; else TIER="neutral"; fi
