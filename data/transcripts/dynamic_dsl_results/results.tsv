@@ -1,0 +1,6 @@
+turn	chars	lex_size	new_terms
+1	2953	4	DS=distributed system, NP=network partition, EC=eventual consistency
+2	4657	7	LE=leader election, LR=log replication, FT=fault tolerance
+3	6276	11	DT=distributed transactions, SC=strong consistency, CR=conflict resolution, 2PC=two-phase commit
+4	7323	12	SB=split-brain
+5	11359	19	KVS=key-value store, RL=replication lag, WAL=write-ahead log, CH=consistent hashing, MVCC=multi-version concurrency control, HLC=hybrid logical clock, GP=gossip protocol

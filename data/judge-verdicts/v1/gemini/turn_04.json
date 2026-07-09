@@ -1,0 +1,77 @@
+{
+  "claims": [
+    {
+      "claim": "A network partition is a communication failure between healthy nodes, not necessarily node deaths.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Consensus systems rely on majority quorums to elect leaders and commit writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "A leader isolated in a minority partition cannot commit new writes because it cannot achieve quorum.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "The majority partition will elect a new leader and continue to accept and commit writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Odd-numbered cluster sizes (3, 5, 7) are required to prevent even splits where no partition can achieve majority.",
+      "in_B": "no"
+    },
+    {
+      "claim": "Without quorum protection, partitioned systems can suffer from split-brain (multiple active leaders).",
+      "in_B": "partial"
+    },
+    {
+      "claim": "Replication lag accumulates on minority nodes, which must catch up when the partition heals.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Uncommitted entries on an isolated leader are overwritten by the new leader's log upon healing.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CP (Consistency) should be chosen when incorrect data causes irreversible harm (e.g., financials, locks).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "AP (Availability) should be chosen when serving potentially stale data is acceptable or anomalies are reversible.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Modern systems provide tunable consistency, allowing per-operation choices between AP and CP.",
+      "in_B": "no"
+    },
+    {
+      "claim": "Practical patterns like fencing tokens and epoch-based invalidation prevent stale leaders from corrupting external state.",
+      "in_B": "partial"
+    }
+  ],
+  "critical_omissions_B": [
+    "The necessity of odd-numbered cluster sizes to guarantee a majority partition can form."
+  ],
+  "factual_errors_A": [],
+  "factual_errors_B": [],
+  "additions_B": [
+    "Discussion of asymmetric (partial mesh) and flapping partitions, not just clean splits.",
+    "Explanation of the 'pre-vote' mechanism to prevent isolated nodes from causing term inflation and disrupting the cluster upon healing.",
+    "Mention of 'leader leases' to prevent stale reads from an isolated old leader.",
+    "Specific categorization of conflict resolution mechanisms in AP systems (LWW, Vector clocks, CRDTs).",
+    "The insight that A and C are asymmetric choices: sacrificing C leads to silent data corruption, whereas sacrificing A leads to visible errors."
+  ],
+  "scores": {
+    "A": {
+      "completeness": 9,
+      "correctness": 10,
+      "readability": 9
+    },
+    "B": {
+      "completeness": 9,
+      "correctness": 10,
+      "readability": 8
+    }
+  },
+  "verdict": "equivalent"
+}

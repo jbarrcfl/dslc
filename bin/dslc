@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# dslc — DSL response compressor.
+# Research basis: research/FINDINGS.md in this repo.
+#   neutral    = v3 two-pass wording-only. Judged: recall 1.000, 10/10 equivalent (~13% reduction).
+#   aggressive = v2-grade content-thinning (48.6% measured, downstream-task parity 40/40
+#                vs full context — ceiling effect, harder battery pending). Validated for
+#                LLM-reader contexts only; refuses for human readers unless --force
+#                (human claim recall ~0.80, below the bar for unattended human use).
+# Escalation: --reader llm selects aggressive; --min-reduction N bumps a neutral pass
+# to aggressive (LLM readers only) when the neutral pass lands under N%.
+set -euo pipefail
+
+TIER="auto"
+READER="${DSLC_READER:-human}"
+MODEL="${DSLC_MODEL:-Claude Sonnet 4.6 (Thinking)}"
+MIN_REDUCTION=""
+LEXICON_FILE=""
+EMIT_LEXICON=""
+STATS=0
+FORCE=0
+INPUT=""
+
+usage() {
+  cat >&2 <<'EOF'
+usage: dslc [options] [FILE]           (reads stdin if no FILE)
+  --tier neutral|aggressive|auto   compression tier (default auto: reader-based)
+  --reader human|llm               who consumes the output (default $DSLC_READER or human)
+  --model "NAME"                   agy model (default Sonnet 4.6 Thinking)
+  --min-reduction N                bump neutral→aggressive if reduction < N% (llm reader only)
+  --lexicon FILE                   pre-declared abbreviations to use without declaration
+  --emit-lexicon FILE              append abbreviations coined in this run
+  --stats                          print token stats to stderr
+  --force                          allow aggressive tier for human readers (unvalidated)
+EOF
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tier) TIER="$2"; shift 2;;
+    --reader) READER="$2"; shift 2;;
+    --model) MODEL="$2"; shift 2;;
+    --min-reduction) MIN_REDUCTION="$2"; shift 2;;
+    --lexicon) LEXICON_FILE="$2"; shift 2;;
+    --emit-lexicon) EMIT_LEXICON="$2"; shift 2;;
+    --stats) STATS=1; shift;;
+    --force) FORCE=1; shift;;
+    -h|--help) usage;;
+    -*) echo "dslc: unknown flag $1" >&2; usage;;
+    *) INPUT="$1"; shift;;
+  esac
+done
+
+if [[ -n "$INPUT" ]]; then
+  [[ -r "$INPUT" ]] || { echo "dslc: cannot read $INPUT" >&2; exit 1; }
+  TEXT="$(cat "$INPUT")"
+else
+  TEXT="$(cat)"
+fi
+[[ -n "$TEXT" ]] || { echo "dslc: empty input" >&2; exit 1; }
+
+if [[ "$TIER" == "auto" ]]; then
+  if [[ "$READER" == "llm" ]]; then TIER="aggressive"; else TIER="neutral"; fi
+fi
+
+if [[ "$TIER" == "aggressive" && "$READER" == "human" && $FORCE -ne 1 ]]; then
+  echo "dslc: aggressive tier is unvalidated for human readers (recall ~0.80, validation in progress)." >&2
+  echo "dslc: use --reader llm, or --force to override." >&2
+  exit 2
+fi
+
+LEX_SEED=""
+if [[ -n "$LEXICON_FILE" && -r "$LEXICON_FILE" ]]; then
+  LEX_SEED="PRE-DECLARED ABBREVIATIONS (use directly, no declaration needed):
+$(cat "$LEXICON_FILE")
+
+"
+fi
+
+# Coin thresholds from dynamic_lexicon_savings.lean: coin iff (k-2)(l-a) > a+d.
+# In practice: 3+ word terms need >=4 uses; 2-word terms need >=8 uses; never
+# coin when the abbreviation is not strictly shorter.
+COIN_RULE='When a multi-word term recurs, coin an abbreviation — write `full term [=AB]`
+once, then AB — but only when it pays: terms of 3+ words need >=4 occurrences,
+2-word terms need >=8, and never coin if the abbreviation is not strictly
+shorter than the term. Symbols >= <= -> allowed; do not use the symbols
+for therefore/because/iff/forall/exists — write the words.'
+
+NEUTRAL_PROTOCOL="Rewrite the following text to minimize tokens with ZERO content loss.
+
+HARD INVARIANT: every technical claim, mechanism, tradeoff, caveat, number,
+and example in the original MUST appear in the rewrite. Deleting or thinning
+content is failure. Only the wording compresses.
+
+Rules:
+1. Cut filler, framing sentences, restatements, and rhetorical transitions.
+2. ${COIN_RULE}
+3. Keep tables and code blocks (compress their prose labels only).
+4. Output ONLY the rewritten text. No commentary.
+
+${LEX_SEED}ORIGINAL TEXT:
+"
+
+AGGRESSIVE_PROTOCOL="Rewrite the following text for an LLM reader, minimizing tokens hard.
+
+PRESERVE: every mechanism, number, decision-relevant claim, and caveat.
+MAY CUT: illustrative examples beyond the first, restated points, rhetorical
+scaffolding, background a competent model already knows.
+
+Rules:
+1. Maximum density. No filler, no preamble, no framing.
+2. ${COIN_RULE}
+3. Keep tables/code (compress prose labels only).
+4. Output ONLY the rewritten text. No commentary.
+
+${LEX_SEED}ORIGINAL TEXT:
+"
+
+run_pass() {  # $1 = protocol, stdin-safe via var
+  local protocol="$1"
+  agy --model "$MODEL" --print-timeout 8m --print "${protocol}${TEXT}" 2>/dev/null
+}
+
+count() { printf '%s' "$1" | wc -c | tr -d ' '; }
+
+orig_c=$(count "$TEXT")
+
+if [[ "$TIER" == "neutral" ]]; then
+  OUT="$(run_pass "$NEUTRAL_PROTOCOL")"
+  out_c=$(count "$OUT")
+  red=$(( (orig_c - out_c) * 100 / orig_c ))
+  # Escalation: bump up when detected — neutral underperformed and reader is an LLM
+  if [[ -n "$MIN_REDUCTION" && $red -lt $MIN_REDUCTION && "$READER" == "llm" ]]; then
+    echo "dslc: neutral pass ${red}% < ${MIN_REDUCTION}% — escalating to aggressive (llm reader)" >&2
+    TEXT="$OUT"
+    OUT="$(run_pass "$AGGRESSIVE_PROTOCOL")"
+    out_c=$(count "$OUT")
+    red=$(( (orig_c - out_c) * 100 / orig_c ))
+    TIER="neutral→aggressive"
+  fi
+else
+  OUT="$(run_pass "$AGGRESSIVE_PROTOCOL")"
+  out_c=$(count "$OUT")
+  red=$(( (orig_c - out_c) * 100 / orig_c ))
+fi
+
+if [[ -n "$EMIT_LEXICON" ]]; then
+  # harvest `full term [=AB]` declarations coined in this run
+  printf '%s\n' "$OUT" | grep -oE '[A-Za-z][A-Za-z -]+ \[=[A-Za-z0-9]+\]' \
+    | sed -E 's/^(.*) \[=(.*)\]$/\2=\1/' >> "$EMIT_LEXICON" || true
+fi
+
+printf '%s\n' "$OUT"
+
+if [[ $STATS -eq 1 ]]; then
+  echo "dslc: tier=${TIER} reader=${READER} ${orig_c}→${out_c} chars (−${red}%)" >&2
+fi

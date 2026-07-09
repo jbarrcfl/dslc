@@ -1,0 +1,545 @@
+# Designing a Distributed Key-Value Store
+
+## Goals & Requirements
+
+```
+Functional:
+  GET(key) → value | not_found
+  PUT(key, value) → ok | error
+  DELETE(key) → ok | error
+  CAS(key, expected_value, new_value) → ok | conflict | error
+
+Non-Functional:
+  Tunable consistency: strong (CP) or eventual (AP) per operation
+  Survive minority node failures (up to f failures in 2f+1 cluster)
+  Survive network partitions without split-brain
+  Bounded staleness guarantees under replication lag
+  Sub-10ms p50 local reads; sub-100ms strongly consistent ops
+  Horizontal scaling via consistent hashing
+```
+
+## Architecture
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                         CLIENT LAYER                               │
+│  Smart Client Library (routing, retry, consistency negotiation)    │
+└──────────────────────────┬─────────────────────────────────────────┘
+                           │
+┌──────────────────────────▼─────────────────────────────────────────┐
+│                      COORDINATOR LAYER                             │
+│  Any node can be coordinator (like Cassandra, DynamoDB)            │
+│  - Receives client request                                         │
+│  - Determines which shards/replicas own the key                    │
+│  - Fans out to replicas, collects quorum                           │
+│  - Returns result to client                                        │
+└──────┬──────────────┬──────────────┬──────────────┬───────────────┘
+       │              │              │              │
+┌──────▼──────┐ ┌─────▼──────┐ ┌────▼───────┐ ┌───▼────────┐
+│  Shard 0    │ │  Shard 1   │ │  Shard 2   │ │  Shard N   │
+│  Raft Group │ │  Raft Group│ │  Raft Group│ │  Raft Group│
+│  (3 nodes)  │ │  (3 nodes) │ │  (3 nodes) │ │  (3 nodes) │
+└─────────────┘ └────────────┘ └────────────┘ └────────────┘
+       │
+┌──────▼──────────────────────────────────────────────────────────┐
+│                     STORAGE LAYER (per node)                    │
+│  LSM-Tree (RocksDB-style): MemTable → L0 SSTables → Compaction  │
+│  WAL: Write-Ahead Log for crash recovery                        │
+│  MVCC: Multi-version store for snapshot reads                   │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## Data Distribution: Consistent Hashing
+
+### Ring Design
+
+```
+                    0°
+              ┌─────┴─────┐
+         315° │   Node A  │ 45°
+              │  (0-90°)  │
+    270° ─────┤     +     ├───── 90°
+              │  Node D   │
+         225° │ (270-360°)│ 135°
+              └─────┬─────┘
+                   180°
+            Node B (90-180°)
+            Node C (180-270°)
+
+Key "user:42" → SHA256 → 147° → owned by Node C
+```
+
+### Virtual Nodes [=VN]
+
+Each physical node owns multiple ring positions (e.g., 150 VN) for even load and smooth rebalancing:
+
+```
+Physical Node A → VN at [12°, 87°, 134°, 201°, 289°, ...]
+Physical Node B → VN at [34°, 99°, 156°, 223°, 312°, ...]
+
+Adding a new node:
+  Steals ~1/N of each existing node's ranges
+  Only those ranges' data migrated; no global rehash
+```
+
+### Replication Factor
+
+Each key replicated to R consecutive ring nodes (default R=3):
+
+```
+Key at 147° → primary: Node C
+            → replica 1: Node D (next clockwise)
+            → replica 2: Node A (next clockwise after D)
+```
+
+## Consensus: Multi-Raft [=MR]
+
+Each shard runs an independent Raft group. MR is used by TiKV, CockroachDB, etcd.
+
+### Single Raft vs MR
+
+```
+Single Raft:
+  All writes → single leader → single log → bottleneck
+  Leader failure → entire DB unavailable during election
+
+MR (one group per shard):
+  Shard 0 leader on Node A
+  Shard 1 leader on Node B   ← concurrent, independent
+  Shard 2 leader on Node C
+  → N shards × throughput of 1 Raft group
+  → Leader failure affects only that shard (~150ms election)
+```
+
+### Raft Group (per shard)
+
+```
+┌─────────────────────────────────────────────────┐
+│                  RAFT GROUP                     │
+│  ┌──────────┐   replication   ┌──────────┐      │
+│  │ Leader   │────────────────►│Follower 1│      │
+│  │ (Node A) │                 │ (Node B) │      │
+│  └──────────┘────────────────►└──────────┘      │
+│       │         replication   ┌──────────┐      │
+│       └───────────────────────►Follower 2│      │
+│                               │ (Node C) │      │
+│                               └──────────┘      │
+│  Raft Log: [entry1, entry2, entry3, ...]        │
+│  State Machine: RocksDB instance                │
+└─────────────────────────────────────────────────┘
+```
+
+### Log Entry Format
+
+```go
+type RaftEntry struct {
+    Term      uint64
+    Index     uint64
+    Type      EntryType   // Normal | Config | Barrier
+    Data      []byte      // serialized Command
+    ClientID  string      // for idempotency
+    SeqNum    uint64      // per-client sequence number
+}
+
+type Command struct {
+    Op          OpType   // PUT | DELETE | CAS
+    Key         string
+    Value       []byte
+    CASExpected []byte   // only for CAS
+}
+```
+
+## Tunable Consistency
+
+Every operation carries a `ConsistencyLevel [=CL]`:
+
+```go
+type ConsistencyLevel int
+
+const (
+    Eventual         ConsistencyLevel = iota // AP: local replica, no coordination
+    BoundedStaleness                         // AP: local, bounded staleness guarantee
+    Strong                                   // CP: leader only (always fresh)
+    Session                                  // CP: read-your-writes
+    Linearizable                             // CP: strongest, includes leader lease check
+)
+```
+
+### Read Path by CL
+
+```
+EVENTUAL (GET x):
+  Coordinator → nearest local replica → return immediately
+  Latency: ~1ms; risk: arbitrarily stale if replica lagging
+
+BOUNDED_STALENESS (GET x, max_staleness=5s):
+  Coordinator → local replica
+  Replica checks: now() - last_applied_timestamp ≤ 5s?
+    ├── YES → serve immediately
+    └── NO  → wait for catch-up OR redirect to leader
+  Latency: ~1-5ms; data ≤5s old
+
+STRONG (GET x):
+  Coordinator → shard leader (always current state machine)
+  Latency: ~5-15ms (one hop); risk: leader is throughput bottleneck
+
+LINEARIZABLE (GET x):
+  Coordinator → shard leader → ReadIndex RPC:
+    1. Leader records current commit index (ci)
+    2. Sends heartbeat to confirm still leader
+    3. Heartbeat ack'd by majority → safe to read
+    4. State machine applies to ci → serve
+  Latency: ~15-50ms (heartbeat RTT)
+  Guarantee: reads reflect all writes completed before this read
+```
+
+### Write Path
+
+```
+PUT(key, value, consistency=QUORUM):
+1. Client → any coordinator
+2. Coordinator: hash(key) → shard ID → find Raft leader
+3. Coordinator → leader: AppendEntry(PUT, key, value)
+4. Leader: write to WAL, send AppendEntries to followers
+5. Leader: wait for ⌊N/2⌋+1 acks (majority)
+6. Leader: commit → apply to RocksDB
+7. Leader → coordinator: {ok, commit_index: 1042}
+8. Coordinator → client: ok
+
+PUT(key, value, consistency=ASYNC):
+  Steps 1-4 same; leader returns ok after local WAL write
+  Replication async; risk: leader crash before replication = data loss
+  Use only for non-critical, high-throughput data
+```
+
+## CAP Tradeoffs
+
+### Partition Policy
+
+```go
+type PartitionPolicy struct {
+    MajorityBehavior MinorityMode  // FullyAvailable (default)
+    MinorityBehavior MinorityMode  // ReadOnly | Unavailable | ServeStale
+    PartitionTimeout time.Duration // default: 2 × election_timeout
+    MaxStaleness     time.Duration // default: 30s (if ServeStale)
+}
+```
+
+### Behavior Matrix During Partition
+
+```
+                   MAJORITY PARTITION    MINORITY PARTITION
+CP (default):      Full R+W             Unavailable ("no quorum" error)
+                   (new leader elected
+                    if old isolated)
+
+AP-ReadOnly:       Full R+W             Reads only (stale); writes rejected
+
+AP-Serve:          Full R+W             Reads + local writes (conflicts on heal)
+
+AP-Queue:          Full R+W             Queue writes locally; replay on heal
+```
+
+### Partition Detection
+
+```
+Health check loop (every 50ms):
+  For each peer: send Ping, wait 200ms for Pong
+
+Declare partition if:
+  ≥ ⌊N/2⌋ peers unreachable for > partition_timeout
+  (not on first miss — could be transient)
+  Anti-flap: require 3 consecutive failed checks before action
+```
+
+## Failure Scenarios
+
+### Failure 1: Leader Crashes Mid-Commit
+
+```
+Leader appends entry #100 to WAL, sends AppendEntries to B and C.
+B receives and acks. Leader crashes before C receives.
+
+State after crash:
+  A (dead): log[100] = PUT(x,42)  ← WAL, not committed
+  B:         log[100] = PUT(x,42)  ← received, not committed
+  C:         log ends at 99
+
+Election: say C wins (higher term).
+  C sends AppendEntries(index=100) → B; B's entry 100 overwritten.
+  → x=42 lost. Client timed out, retries.
+  → Retry: PUT(x,42) succeeds in new term. ✓
+
+Safety: x=42 never committed (no majority ack); losing it is correct.
+```
+
+### Failure 2: Slow Follower / Replication Lag
+
+```
+Leader: 100 ops/sec. Follower B (GC pause/disk I/O): 50 ops/sec.
+
+After 10s:
+  Leader log: [1..1000], committed: 1000
+  Follower B: log[1..500], applied: 500
+  Lag: 500 entries / ~5s
+
+Leader tracks per-follower state:
+  follower_state[B] = {
+    nextIndex:  501,
+    matchIndex: 500,
+    lastContact: t-0.1s,
+    lagEntries: 500,
+  }
+
+Leader still commits (majority = A + C sufficient).
+If B's lag > threshold (e.g., 10,000 entries): mark B "lagging",
+  exclude from commit quorum.
+B recovery: catches up; no data loss (log entries are idempotent replays).
+```
+
+### Failure 3: Network Partition + Stale Leader
+
+```
+Leader A partitioned from B and C.
+A: keeps accepting writes, tries replication → times out → never commits.
+
+B and C: election timer fires on B after 300ms; B wins term 8 (A was term 7).
+
+A eventually receives message with term=8 → A's term < 8 → steps down,
+  becomes follower, syncs from B.
+
+A's queued uncommitted writes: never majority-ack'd → discarded.
+Clients timeout → retry → succeed with B as leader. ✓
+
+Fencing: A prevented from damage by term number. Storage layer rejects
+  writes from old leader token (epoch-based fencing).
+```
+
+### Failure 4: Symmetric Partition
+
+```
+3-node cluster. Catastrophic event:
+  A cannot reach B or C; B cannot reach A or C; C cannot reach A or B.
+
+All election timers fire; all try to become leader.
+None achieves majority (need 2 of 3). No leader.
+
+Writes: unavailable.
+Reads: CP → "no quorum"; AP → serve local data with "stale" flag.
+
+Recovery: network heals; first election timer fires → wins (2 votes).
+Total downtime: ~150-300ms + network heal time.
+```
+
+## Bounded Staleness: Hybrid Logical Clocks [=HLC]
+
+Wall clocks drift across machines; HLC tracks causality without full sync:
+
+```go
+type HLCTimestamp struct {
+    WallTime int64  // physical time (nanoseconds)
+    Logical  int32  // counter for same-millisecond events
+    NodeID   uint32 // tie-break
+}
+
+func (h *HLC) Now() HLCTimestamp {
+    wall := time.Now().UnixNano()
+    h.mu.Lock(); defer h.mu.Unlock()
+    if wall > h.ts.WallTime {
+        h.ts = HLCTimestamp{WallTime: wall, Logical: 0}
+    } else {
+        h.ts.Logical++  // same wall time: increment logical
+    }
+    return h.ts
+}
+
+func (h *HLC) Update(msg HLCTimestamp) {
+    h.mu.Lock(); defer h.mu.Unlock()
+    if msg.WallTime > h.ts.WallTime {
+        h.ts = HLCTimestamp{msg.WallTime, msg.Logical + 1, h.nodeID}
+    } else if msg.WallTime == h.ts.WallTime && msg.Logical >= h.ts.Logical {
+        h.ts.Logical = msg.Logical + 1
+    }
+}
+```
+
+### MVCC for Snapshot Reads
+
+Each write creates a new version; no in-place overwrite:
+
+```
+RocksDB key encoding: <key><timestamp_desc> → value
+
+key "user:42":
+  user:42|T=1000 → {"name":"Alice","age":30}  ← latest
+  user:42|T=950  → {"name":"Alice","age":29}
+  user:42|T=800  → {"name":"Alicia","age":29}
+
+Read at T=960: seek user:42|T=960 → first key ≤ T=960 → T=950 → age=29
+
+Reads never block writes; writes never block reads (different version slots).
+```
+
+### Garbage Collection
+
+```
+Retain versions for GC window (e.g., 10 min):
+  - Allows in-flight snapshot reads to complete
+  - Allows lagging followers to read historical versions
+  After GC window: compact old versions
+
+Only compact versions older than: now() - max(gc_window, max_replication_lag)
+Triggered by periodic background job per shard.
+```
+
+## Anti-Entropy: Repairing Diverged Replicas
+
+When replicas diverge (crash recovery, long partition), repair beyond the Raft log (which may be truncated):
+
+### Merkle Tree Repair
+
+```
+Each node maintains Merkle tree over key space (per shard):
+
+                Root Hash
+               /         \
+          Hash(L)          Hash(R)
+         /       \        /       \
+      H(A)      H(B)   H(C)      H(D)
+      / \        / \   / \        / \
+    k1  k2    k3  k4 k5  k6    k7  k8
+
+Protocol (low-traffic periods):
+  1. Node A sends root hash to Node B
+  2. Same → no repair (fast path)
+  3. Different → recurse left then right subtree
+  4. Find differing leaves → exchange those key-value pairs
+  Complexity: O(differences × log N), not O(total keys)
+```
+
+### Read Repair
+
+```
+GET(x), CL=QUORUM → coordinator sends to [A, B, C]:
+  A: x=42, version=T:1000
+  B: x=42, version=T:1000
+  C: x=39, version=T:950  ← stale
+
+Coordinator:
+  1. Returns x=42 to client (most recent, quorum agrees)
+  2. Async PUT(x=42, T:1000) → C (read repair)
+  3. C updates to x=42
+
+Cost: one extra async write per divergent read.
+```
+
+## Fault Tolerance Guarantees
+
+```
+GUARANTEE 1: No Split-Brain
+  At most one leader per shard per term.
+  Raft election requires majority vote; two leaders require two
+  disjoint majorities — impossible: |S1 ∩ S2| ≥ 1 always.
+
+GUARANTEE 2: No Committed Data Loss
+  Committed write (majority ack) survives up to f failures (2f+1 cluster).
+  Committed entry exists on majority M; new leader needs votes from
+  majority M'; |M ∩ M'| ≥ 1 by pigeonhole.
+  Election restriction ensures new leader has all committed log.
+
+GUARANTEE 3: Linearizability (CL=Linearizable)
+  All ops appear to execute at a single point in time.
+  Reads reflect all writes completed before them; no time regression.
+  Mechanism: ReadIndex + leader lease validation.
+
+GUARANTEE 4: Bounded Staleness (when configured)
+  Eventual reads ≤ max_staleness seconds old.
+  If follower lag exceeds max_staleness: wait for catch-up or redirect to leader.
+  Mechanism: HLC timestamp per entry + read-time check.
+
+GUARANTEE 5: At-Least-Once + Idempotency → Exactly-Once
+  Clients tag requests with (ClientID, SeqNum).
+  Server deduplicates: SeqNum already applied → return cached result.
+  Dedup table retained 5 minutes (long enough for retries).
+```
+
+### Failure Tolerance Table
+
+| Cluster Size | Max Tolerated Failures | Quorum |
+|---|---|---|
+| 1 | 0 | 1 |
+| 3 | 1 | 2 |
+| 5 | 2 | 3 |
+| 7 | 3 | 4 |
+| 2f+1 | f | f+1 |
+
+### Recovery Time Objectives
+
+| Failure Type | Detection | Recovery | Data Loss? |
+|---|---|---|---|
+| Follower crash | Next heartbeat (~100ms) | Automatic, sync on rejoin | None |
+| Leader crash | Election timeout (150-300ms) | New leader elected | None (uncommitted only) |
+| Network partition | 2 × election timeout (~600ms) | Automatic on heal | None (minority writes queued) |
+| Full cluster crash | Manual/restart | Replay WAL from last snapshot | None |
+| Disk corruption (1 node) | Background checksum job | Restore from other replicas | None |
+| Disk corruption (f+1 nodes) | — | Manual intervention | Possible |
+
+## Complete Request Flow
+
+```
+Client: PUT("user:42", {name:"Alice"}, consistency=STRONG)
+
+┌─ ROUTING ──────────────────────────────────────────────────────┐
+│  hash("user:42") = 0xA3F2... → 147°                           │
+│  Shard-7; Raft group: {Node-B (leader), Node-E, Node-G}        │
+└────────────────────────────────────────────────────────────────┘
+                          │
+                          ▼
+┌─ COORDINATOR (Node-A) ─────────────────────────────────────────┐
+│  ClientID = "client-xyz", SeqNum = 1042                        │
+│  HLC      = T:1720556400.123456789                             │
+│  Forward to Node-B                                             │
+└────────────────────────────────────────────────────────────────┘
+                          │
+                          ▼
+┌─ LEADER (Node-B) ──────────────────────────────────────────────┐
+│  1. Dedup check: (client-xyz, 1042) seen? No → proceed         │
+│  2. Append to Raft log: entry #1042, term=5                    │
+│  3. Write to WAL (durable)                                     │
+│  4. Send AppendEntries to Node-E and Node-G                    │
+└────────────────────────────────────────────────────────────────┘
+          │                              │
+          ▼                              ▼
+┌─ FOLLOWER Node-E ──────┐   ┌─ FOLLOWER Node-G ──────────────┐
+│  Append #1042 to log   │   │  Append #1042 to log           │
+│  Write to WAL          │   │  Write to WAL                  │
+│  ACK → Node-B          │   │  ACK → Node-B                  │
+└────────────────────────┘   └────────────────────────────────┘
+                          │
+                          ▼
+┌─ LEADER (Node-B) ──────────────────────────────────────────────┐
+│  2 ACKs (E+G) → majority (2 of 3)                             │
+│  Commit index → 1042                                           │
+│  Apply to RocksDB: WRITE("user:42|T:1720556400.123", value)   │
+│  Cache dedup: (client-xyz, 1042) → ok                         │
+│  Broadcast commit index in next heartbeat (E, G apply too)    │
+└────────────────────────────────────────────────────────────────┘
+                          │
+                          ▼
+                 Client: OK  (~8ms total)
+```
+
+## Key Design Decisions
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Consensus | Multi-Raft | Independent shard leaders; no global bottleneck |
+| Distribution | Consistent hashing + VN | Smooth rebalancing, even load |
+| Storage | LSM-tree (RocksDB) | Write-optimized, range scans, compaction |
+| Time | HLC | Causality without tight clock sync |
+| Versioning | MVCC | Reads never block writes; snapshot isolation |
+| Consistency | Tunable per-op | Match guarantees to use case |
+| Repair | Merkle tree + read repair | Efficient background + opportunistic |
+| Idempotency | (ClientID, SeqNum) dedup | Exactly-once despite retries |
+| Partition policy | CP default, AP configurable | Explicit; no accidental split-brain |
+| Replication lag | Bounded staleness with HLC | Predictable freshness SLA |

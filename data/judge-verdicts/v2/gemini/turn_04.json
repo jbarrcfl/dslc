@@ -1,0 +1,72 @@
+{
+  "claims": [
+    {
+      "claim": "A network partition occurs when healthy nodes lose the ability to communicate over the network.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Consensus systems rely on majority quorums to elect leaders and commit writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "A leader in a minority partition cannot commit writes because it cannot receive majority acknowledgment.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "When a partition heals, a minority leader reverts to a follower and discards its uncommitted writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Even-numbered clusters are dangerous because an even split results in no majority and total write unavailability, making odd numbers preferred.",
+      "in_B": "no"
+    },
+    {
+      "claim": "Systems lacking quorum-based protection can suffer from split-brain scenarios.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Replication lag accumulates during a partition, forcing minority nodes to catch up when it heals.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Committed entries are immutable, while uncommitted entries on isolated nodes are safely overwritten.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Choosing Consistency (CP) involves refusing requests and returning errors to prevent serving stale data.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Choosing Availability (AP) involves serving potentially stale data to ensure the system remains responsive.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Fencing tokens or epochs prevent a stale partitioned leader from successfully writing to external systems.",
+      "in_B": "yes"
+    }
+  ],
+  "critical_omissions_B": [
+    "Explicitly mentioning the danger of even splits and the resulting recommendation to use odd-numbered cluster sizes."
+  ],
+  "factual_errors_A": [],
+  "factual_errors_B": [],
+  "additions_B": [
+    "Introduction of the PACELC theorem to explain latency tradeoffs in the absence of partitions.",
+    "Mention of STONITH (hardware-level fencing) as a robust alternative to software fencing tokens.",
+    "Explanation of snapshot transfer as an optimization to resolve extreme replication lag instead of raw log replay.",
+    "Discussion of how write throughput limitations in strongly consistent systems often drive the decision to choose AP/EC."
+  ],
+  "scores": {
+    "A": {
+      "completeness": 9,
+      "correctness": 10,
+      "readability": 9
+    },
+    "B": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 9
+    }
+  },
+  "verdict": "B_better"
+}

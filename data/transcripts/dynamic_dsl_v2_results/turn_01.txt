@@ -1,0 +1,65 @@
+## CAP Theorem
+
+CAP theorem [=CAP] states a distributed system can guarantee at most **2 of 3** properties simultaneously:
+
+- **Consistency (C)** — every read receives the most recent write or an error; all nodes see the same data at the same time.
+- **Availability (A)** — every request receives a (possibly stale) non-error response.
+- **Partition Tolerance (P)** — the system continues operating when network partitions drop/delay messages between nodes.
+
+### Why P is non-negotiable in practice
+
+Network partitions are an inevitable physical reality. A distributed system that cannot tolerate partitions is not deployable over real networks. So the real choice is always **CP vs AP** — what to sacrifice *during* a partition.
+
+---
+
+## CP Systems (sacrifice A during partition)
+
+When a partition occurs, nodes that cannot confirm quorum refuse to respond rather than risk returning stale data.
+
+- **Behavior**: queries block or return errors until the partition heals.
+- **Examples**: HBase, Zookeeper, etcd, traditional RDBMS clusters with synchronous replication.
+- **Use when**: strong consistency is mandatory — financial ledgers, inventory reservations, distributed locks.
+
+## AP Systems (sacrifice C during partition)
+
+Nodes remain responsive but may serve divergent (stale) data; conflicts are resolved after the partition heals (eventual consistency [=EC]).
+
+- **Behavior**: reads may return outdated values; writes succeed on reachable nodes and reconcile later.
+- **Examples**: Cassandra, CouchDB, DynamoDB (default config), Riak.
+- **Use when**: availability and low latency matter more than strict freshness — shopping carts, DNS, social feeds, sensor data ingestion.
+
+---
+
+## Key implications for distributed database design
+
+**1. EC ≠ "no consistency"**
+EC systems provide weaker but real guarantees (monotonic reads, read-your-writes, causal consistency). These are often sufficient and can be tuned per-operation (e.g., Cassandra's `QUORUM` vs `ONE` read levels).
+
+**2. CAP is binary; real systems are a dial**
+PACELC (an extension of CAP) captures this better: even *without* a partition, you face a Latency vs. Consistency tradeoff. Synchronous replication adds latency; async replication risks staleness.
+
+**3. CAP applies per-operation, not per-system**
+Many databases (DynamoDB, CosmosDB) let you choose consistency level per request, effectively picking CP or AP behavior at operation granularity.
+
+**4. Partition duration matters**
+CP systems don't lose A permanently — only during the partition window. For short, infrequent partitions, CP may be operationally acceptable even in high-availability contexts.
+
+**5. Conflict resolution is the AP design burden**
+AP systems must implement merge strategies: last-write-wins (simple but loses concurrent writes), vector clocks (tracks causality), CRDTs (conflict-free replicated data types [=CRDT]) which merge automatically with mathematical guarantees. CRDTs are the strongest tool for AP consistency without coordination.
+
+**6. CAP says nothing about durability or throughput**
+A CP system can still lose data if it crashes before flushing to disk; always layer CAP reasoning with durability (write-ahead logs, fsync, replication factor) analysis separately.
+
+---
+
+## Quick reference
+
+| Property sacrificed | System type | Typical guarantee | Example |
+|---|---|---|---|
+| A | CP | Linearizability | etcd, HBase |
+| C | AP | EC / causal | Cassandra, DynamoDB |
+| P | CA | Strong consistency | Single-node RDBMS (not truly distributed) |
+
+CA is theoretically possible only in a single-node or perfectly reliable network — neither holds at scale.
+
+∇lex 3 [EC, CRDT, CAP]

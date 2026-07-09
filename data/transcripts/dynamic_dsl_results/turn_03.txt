@@ -1,0 +1,114 @@
+## Strong Consistency vs. EC: Key Tradeoffs
+
+The choice between distributed transactions [=DT] with strong consistency [=SC] and EC with conflict resolution [=CR] is fundamentally about **where you pay the cost of coordination** — before the write (SC) or after (EC).
+
+---
+
+### The coordination cost equation
+
+```
+SC: coordinate BEFORE commit → higher latency, lower throughput, guaranteed correctness
+EC: accept BEFORE commit     → lower latency, higher throughput, deferred correctness
+```
+
+---
+
+### DT with SC
+
+**Mechanism**: typically two-phase commit [=2PC] or Raft/Paxos-based serializable transactions (e.g., Spanner's TrueTime, CockroachDB's MVCC).
+
+**2PC protocol**:
+1. *Prepare phase*: coordinator asks all participants to lock resources and promise to commit.
+2. *Commit phase*: once all ACK, coordinator sends commit; participants release locks.
+
+#### Advantages
+- **Serializability**: transactions appear to execute one-at-a-time — no anomalies (dirty reads, lost updates, write skew).
+- **Simple application logic**: correctness is the DB's problem, not the app's.
+- **Auditability**: a committed state is a single agreed truth.
+
+#### Costs
+| Cost | Mechanism | Impact |
+|---|---|---|
+| **Latency** | 2+ network round-trips minimum | Proportional to geographic spread — cross-continent 2PC adds 100–300ms per TX |
+| **Throughput** | Lock contention during prepare phase | Hot rows become serialization bottlenecks |
+| **Availability** | Coordinator failure → participants block | The "2PC blocking problem" — participants hold locks indefinitely awaiting coordinator recovery |
+| **NP sensitivity** | Partition → SC systems reject writes (CP) | Any NP halts progress |
+
+**The blocking problem** is 2PC's critical flaw: if the coordinator crashes *between* prepare and commit, participants are locked with no way to proceed or roll back without coordinator recovery. Three-phase commit (3PC) partially mitigates this but adds another round-trip and still can't handle NPs.
+
+---
+
+### EC with CR
+
+**Mechanism**: nodes accept writes locally and replicate asynchronously. Concurrent writes to the same data → **conflicts** resolved later via CR strategies.
+
+#### Common CR strategies
+
+| Strategy | Mechanism | Risk |
+|---|---|---|
+| **Last-Write-Wins (LWW)** | Highest timestamp wins | Clock skew → silently drops valid writes |
+| **Vector clocks** | Causal ordering tracks concurrent edits | Complexity; clock size grows with node count |
+| **CRDTs** | Data structures designed to merge deterministically | Expressiveness limited (∃ no general CRDT for all types) |
+| **Operational transform** | Merge concurrent ops (used in Google Docs) | Complex to implement correctly |
+| **Application-level CR** | App receives all conflicts, resolves per business logic | Most flexible; pushes complexity to app layer |
+
+#### Advantages
+- **Low write latency**: local write → immediate ACK → async propagation.
+- **High availability**: no coordinator → no single point of failure; AP under NP.
+- **Horizontal scalability**: no global lock → throughput scales with nodes.
+- **Geographic performance**: users write to nearest region; replication is background.
+
+#### Costs
+| Cost | Mechanism | Impact |
+|---|---|---|
+| **Anomalies** | Concurrent writes → conflicts | Requires explicit CR policy per data type |
+| **Application complexity** | App must handle conflict callbacks or design CRDTs | Significant engineering overhead |
+| **Convergence window** | EC → stale reads during propagation | Reads may return outdated data |
+| **CR unpredictability** | LWW silently loses writes; vector clocks require merge logic | Subtle data loss if CR strategy mismatches semantics |
+
+---
+
+### Head-to-head comparison
+
+| Dimension | DT + SC | EC + CR |
+|---|---|---|
+| Write latency | High (2+ RTTs) | Low (local ACK) |
+| Read freshness | Always current | Possibly stale |
+| Throughput | Limited by lock contention | Near-linear scaling |
+| Availability under NP | Low (CP) | High (AP) |
+| Correctness guarantee | Automatic (DB enforces) | Conditional (depends on CR correctness) |
+| App complexity | Low | High |
+| Geographic span | Costly (latency ∝ distance) | Cheap (async replication) |
+| Failure recovery | May block (2PC) | Always progresses |
+
+---
+
+### When SC wins
+
+- **Financial transfers**: lost updates or write skew → money creation/destruction.
+- **Inventory decrement**: oversell is unacceptable; serializable check-and-decrement required.
+- **Unique constraint enforcement**: e.g., username uniqueness across a DS — EC → race conditions allow duplicates.
+- **Multi-entity invariants**: any invariant spanning multiple rows/tables requires SC to enforce atomically.
+
+### When EC wins
+
+- **Social media feeds, activity streams**: stale by seconds is invisible to users.
+- **Shopping carts** (Amazon Dynamo's canonical example): CR (union of items) is semantically correct; SC would be overkill.
+- **DNS**: EC is designed-in; propagation delay is acceptable.
+- **Collaborative editing**: CRDTs or OT handle CR correctly; SC would serialize all keystrokes globally.
+- **Metrics/analytics ingestion**: approximate counts acceptable; SC at write scale is prohibitive.
+
+---
+
+### The hybrid middle ground
+
+Most modern systems escape the binary:
+
+- **Read-your-writes consistency**: EC globally, but a user always reads their own writes (session consistency).
+- **Causal consistency**: writes that are causally related are ordered; concurrent writes may conflict — stronger than EC, weaker than SC.
+- **Tunable consistency** (Cassandra, DynamoDB): per-request quorum (`QUORUM`, `LOCAL_QUORUM`, `ONE`) — trade latency for freshness at call time.
+- **Saga pattern**: sequences of local DT [=DT] with compensating transactions for rollback — EC at the saga level, SC within each local step. Avoids 2PC's blocking at the cost of complex compensation logic.
+
+∑: SC pays coordination cost upfront — predictable correctness, unpredictable latency. EC defers coordination — predictable latency, application-owned correctness. The right choice is determined by your **anomaly tolerance**, not your preference for simplicity.
+
+∇lex 11 [DT=distributed transactions, SC=strong consistency, CR=conflict resolution, 2PC=two-phase commit]

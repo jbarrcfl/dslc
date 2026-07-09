@@ -1,0 +1,116 @@
+## Network Partitions, LE, and Replication
+
+---
+
+## What a Network Partition Is
+
+A network partition [=NP] is a split where some nodes can communicate with each other but not with nodes on the other side. NPs are not rare edge cases — they occur due to switch failures, misconfigured firewalls, BGP route flaps, rolling restarts, and GC pauses that make a node appear dead.
+
+---
+
+## NP × Leader Election
+
+### Majority-based systems (Raft, Paxos)
+
+When an NP splits a cluster, each side knows only what it can reach:
+
+- **Minority side** (fewer than quorum nodes): followers time out, candidates start LE, but cannot collect majority votes → LE fails, cluster stalls. This is the CP behavior — no writes accepted, no stale leader promoted.
+- **Majority side**: elects a new leader normally after election timeout. The old leader, now isolated in the minority, discovers a higher term when the NP heals and self-demotes.
+
+**Critical invariant**: because two majorities always share ≥1 node, two leaders can never be elected for the same term. Term numbers are the mechanism; a node always rejects RPCs from a lower-term sender.
+
+### Split-brain [=SB]
+
+SB occurs when *both* sides of an NP believe they are authoritative and accept writes. This is the failure mode that majority quorums prevent in Raft/Paxos. It *can* happen in systems without quorum LE (e.g., primary-replica with external failover via a health check daemon): if the health check and the primary are partitioned but the replica is not, the replica is promoted — two primaries exist until the NP heals.
+
+**SB consequences**: divergent writes on both sides, data loss or corruption on reconciliation. The severity depends on whether the system detects and refuses conflicting writes or silently last-write-wins.
+
+---
+
+## NP × Replication
+
+### During NP (majority-side leader)
+
+LR continues normally within the majority. Committed entries reach quorum, so no committed data is at risk. Followers on the minority side fall behind; the leader retries `AppendEntries` to them indefinitely but cannot commit without their acknowledgment (only majority needed, which it already has).
+
+### During NP (minority-side followers)
+
+They see no leader heartbeats → election timeouts fire → candidates emerge → LE attempts fail (no majority reachable) → nodes flip between follower and candidate, consuming CPU but accepting no writes.
+
+### On partition heal
+
+1. Minority nodes reconnect; leader sends `AppendEntries`.
+2. The leader's log is authoritative. Any uncommitted entries on minority nodes are overwritten (they were never committed, so no safety violation — this is Raft's Log Matching Property in action).
+3. Minority nodes catch up via log replication; once their logs match, they're reintegrated as normal followers.
+
+**Replication lag**: nodes that were partitioned for a long time need to catch up potentially thousands of entries. Systems use **snapshot transfer** (leader sends a full state machine snapshot) rather than replaying the entire log when the follower is too far behind.
+
+---
+
+## Fencing: Preventing Stale Primaries from Causing Damage
+
+Even with quorum LE, a brief window exists where the old leader doesn't know it's been replaced (it's partitioned). If it can still reach external systems (e.g., a storage layer), it may issue stale writes.
+
+**Fencing token [=FT]**: a monotonically increasing number issued with each leadership grant (often the Raft term). External resources (storage, lock services) reject any operation from a token older than the highest they've seen. Old leaders self-invalidate on discovery of a higher FT.
+
+**STONITH** ("Shoot The Other Node In The Head"): hardware-level fencing — power off the suspected old primary via IPMI/BMC before promoting the new one. Prevents any possibility of dual writes, at the cost of requiring out-of-band infrastructure.
+
+---
+
+## When to Prefer Availability Over Consistency
+
+This is a domain decision, not a technical one. Prefer AP (sacrifice SC, accept EC) when:
+
+### The cost of unavailability > cost of staleness
+
+| Scenario | Why AP wins |
+|---|---|
+| Shopping cart | Losing items on unavailability is worse than cart merge conflicts |
+| DNS | Stale records acceptable; unreachable DNS is catastrophic |
+| Social feeds / timelines | Users tolerate seeing a post 2 seconds late; they don't tolerate a blank feed |
+| Sensor/IoT ingestion | Data loss from write rejection is worse than out-of-order delivery |
+| Feature flags / config reads | Serving stale config briefly is fine; blocking on config reads kills traffic |
+| Leaderboard / counters | Approximate counts acceptable; unavailability is not |
+| Caching layers | Stale cache is expected; cache unavailability causes backend overload |
+
+### Geographic distribution makes SC prohibitive
+
+Cross-datacenter 2PC or SC replication adds 50–200 ms round-trip per operation. If your p50 SLA is 100 ms, you've already spent your budget on consistency. EC + CR lets each region write locally and reconcile asynchronously.
+
+### Write throughput requirements exceed what quorum allows
+
+SC throughput is bounded by the leader and the slowest quorum member. EC with AP systems (Cassandra, DynamoDB) distribute writes across all nodes with no coordination overhead → orders-of-magnitude higher sustainable write rates.
+
+### Conflicts are rare, detectable, and cheaply resolved
+
+If concurrent writes to the same record happen <0.1% of the time and your CR strategy (CRDT, LWW, user-prompted merge) handles them correctly, the SC overhead isn't justified.
+
+---
+
+## When SC is non-negotiable despite the cost
+
+- **Financial invariants**: account balances, payment deduplication, inventory oversell prevention. A single SB write can cause irrecoverable loss.
+- **Unique constraints**: usernames, email registration, order IDs — EC cannot enforce uniqueness without a coordination point.
+- **Cascading foreign-key relationships**: if consistency of record A depends on record B existing, EC across shards requires distributed saga complexity that often exceeds the cost of SC.
+- **Regulatory compliance**: some jurisdictions require read-after-write consistency for audit trails.
+
+---
+
+## PACELC: The Latency Dimension
+
+CAP only describes behavior *during* an NP. PACELC extends it: even with no partition (P), you trade **Latency vs. Consistency**. Systems like DynamoDB are PA/EL (available during partition, low-latency otherwise); Spanner is PC/EC (consistent during partition, consistent but higher latency otherwise). This captures the real operational tradeoff more precisely than CAP alone.
+
+---
+
+## Decision Heuristic
+
+```
+Can your domain tolerate staleness?
+  No → SC required. Pay the latency/availability cost.
+  Yes → Does data merge cleanly (CRDT-amenable)?
+         Yes → EC + CRDT, full AP.
+         No  → EC + application CR or saga; validate CR logic carefully.
+              → Add a thin CP coordination layer only for invariant enforcement.
+```
+
+∇lex 11 [EC, CRDT, CAP, LE, LR, SC, DT, CR, NP, SB, FT]

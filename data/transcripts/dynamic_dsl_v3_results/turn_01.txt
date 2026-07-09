@@ -1,0 +1,105 @@
+# CAP Theorem
+
+**CAP theorem** (Brewer's theorem, 2000): a distributed data store can guarantee **at most two** of these three simultaneously:
+
+---
+
+## The Three Properties
+
+**C — Consistency:** Every read returns the most recent write or an error. All nodes see the same data at the same time. This is **linearizability** — as if a single up-to-date copy exists.
+
+> ⚠️ Not the same "C" as ACID. ACID consistency = invariants; CAP consistency = read-write recency.
+
+**A — Availability:** Every request to a non-failed node gets a **non-error response** — without guaranteeing recency. System stays operational.
+
+**P — Partition Tolerance:** System operates even when network partitions occur (messages lost or delayed).
+
+---
+
+## Why At Most Two
+
+Network partitions are unavoidable in real distributed systems — hardware fails, packets drop, routers crash. **P is non-negotiable** in practice. The real trade-off:
+
+> **During a partition, sacrifice Consistency or Availability?**
+
+| Trade-off | Behavior During Partition | Examples |
+|-----------|--------------------------|---------|
+| **CP** | Refuses requests (returns error) to stay consistent | HBase, Zookeeper, etcd, MongoDB (w/ strong reads), CockroachDB |
+| **AP** | Serves potentially stale data to stay available | Cassandra, DynamoDB, CouchDB, Riak |
+| **CA** | Only possible without partitions — impractical for distributed systems | Single-node RDBMS (PostgreSQL, MySQL locally) |
+
+---
+
+## Visual Intuition
+
+```
+       Consistency
+           /\
+          /  \
+         /    \
+        / CP   \ CA
+       /        \
+      /____AP____\
+   Availability  Partition
+                Tolerance
+```
+
+In practice, you're always on the bottom edge (AP or CP).
+
+---
+
+## Implications
+
+### 1. Consistency vs. Latency
+Strong consistency requires **coordination** (quorum writes, two-phase commit) → network round-trips → higher latency. AP systems skip this, serving local data immediately.
+
+### 2. Eventual Consistency
+AP systems use **eventual consistency** [=EC]: given enough time without new writes, all replicas converge. Acceptable for shopping carts, social feeds, DNS.
+
+### 3. Conflict Resolution
+AP systems must handle **write conflicts** when partitions heal. Strategies:
+- **Last-Write-Wins (LWW)** — timestamp-based, simple but lossy
+- **CRDTs** (Conflict-free Replicated Data Types) — merge deterministically (Riak, Redis)
+- **Vector Clocks** — track causality to detect/merge concurrent writes
+- **Application-level merging** — conflict resolution pushed to the developer (CouchDB)
+
+### 4. Tunable Consistency
+Cassandra, DynamoDB allow **tuning per operation** via quorum parameters:
+- `W + R > N` → Strong consistency (N = replicas, W = write quorum, R = read quorum)
+- `W + R ≤ N` → EC (faster, available)
+
+### 5. PACELC Extension
+CAP only addresses behavior *during* a partition. **PACELC** extends it:
+
+```
+If Partition → choose A or C
+Else (normal operation) → choose Latency or Consistency
+```
+
+Examples:
+- **Cassandra**: PA/EL — Available during partition, Low latency normally
+- **CockroachDB**: PC/EC — Consistent during partition, Consistent normally (accepts higher latency)
+
+---
+
+## Decision Guide
+
+```
+Need strong consistency? (financial transactions, inventory, auth)
+  ├── YES → CP system (etcd, CockroachDB, Spanner)
+  │          Accept: higher latency, potential unavailability during partitions
+  └── NO  → Tolerate stale reads? (social media, analytics, caching)
+              ├── YES → AP system (Cassandra, DynamoDB)
+              │          Accept: EC, conflict resolution complexity
+              └── SOMETIMES → Tune per-operation (Cassandra quorum, DynamoDB strong reads)
+```
+
+---
+
+## Key Takeaways
+
+1. **P is mandatory** — the real choice is CP vs AP.
+2. **CAP is binary** — describes failure-mode behavior, not normal operation.
+3. **EC** powers most internet scale (Amazon, Netflix, Facebook) — enables high availability and low latency.
+4. **Strong consistency** is achievable at scale (Google Spanner via TrueTime) but at significant infrastructure cost.
+5. **Domain determines choice**: financial systems → CP; social platforms → AP.

@@ -1,0 +1,149 @@
+## NP × LE × Replication: Interactions and Tradeoffs
+
+This question ties together everything from the prior three discussions. NP is the stress-test that forces every system to reveal its true priorities.
+
+---
+
+### What an NP actually looks like
+
+A NP is not always a clean break. Real topologies produce:
+
+```
+Scenario A — Clean split:
+  [Node 1, 2, 3] ←✗→ [Node 4, 5]
+  Majority: {1,2,3}  |  Minority: {4,5}
+
+Scenario B — Partial mesh (asymmetric):
+  1↔2, 2↔3, but 1✗3
+  Node 3 can't reach Node 1 — who is the leader?
+
+Scenario C — Flapping:
+  Partition heals briefly, then re-partitions
+  Repeated LE churn; log divergence risk
+```
+
+Partial and flapping partitions are far more common than clean splits in production — ∵ they arise from congested switches, bad NICs, and misconfigured firewalls, not just cable pulls.
+
+---
+
+### NP × LE
+
+**In a CP system (Raft/Paxos-based)**:
+
+When a NP occurs, the majority partition can elect a leader (quorum achievable); the minority cannot (no quorum). The minority partition becomes **read-only at best, unavailable at worst**.
+
+The dangerous failure mode is **split-brain** [=SB]: two nodes simultaneously believing they are leader.
+
+**How Raft prevents SB**:
+- A leader can only commit entries acknowledged by a **majority**.
+- ∴ even if the old leader is isolated (minority side), it cannot commit new entries — it lacks the ACKs.
+- The majority partition elects a new leader; old leader's uncommitted entries are eventually overwritten.
+- **Term numbers** are the defense: the old leader's term is lower → any node that contacts the new cluster will reject the old leader's RPCs.
+
+**Residual SB risk in Raft**:
+```
+Old leader (minority) still *believes* it's leader
+Clients routing to it may read stale data (committed at old term)
+  → linearizable reads require a leader lease check or quorum read
+  → stale reads are possible w/o this guard (Raft's subtle gap)
+```
+etcd and CockroachDB use **leader leases** (bounded clock intervals) to prevent stale reads from an isolated old leader.
+
+**In an AP system (Cassandra, DynamoDB)**:
+- No single leader for most operations → no LE to disrupt.
+- Both sides of the NP **accept writes independently**.
+- Post-heal: CR [=CR] must reconcile divergent states (LWW, CRDT, etc.).
+- SB [=SB] is by design — AP systems embrace it and resolve it post-hoc.
+
+---
+
+### NP × LR
+
+**Majority-side behavior (CP)**:
+```
+Write arrives → leader appends to log
+             → sends AppendEntries to all followers
+             → majority ACKs (majority-side followers) → commits
+             → minority-side followers don't ACK → ignored for commit
+```
+Minority-side followers fall behind. On heal, the leader replays missing entries via standard LR catch-up. **No data loss** for committed entries — the LR [=LR] invariant holds.
+
+**Minority-side behavior (CP)**:
+- Followers receive no heartbeats → election timeout fires → LE [=LE] attempt.
+- But they can't win (no quorum) → they keep incrementing terms and failing.
+- On heal, their inflated term numbers force the majority leader to step down briefly — a new LE [=LE] occurs. This is why **pre-vote** (Raft extension) exists: candidates check if they *could* win before incrementing term, preventing term inflation from isolated nodes disrupting the majority.
+
+**In AP systems**:
+```
+Partition occurs
+  Side A: accepts writes W_A
+  Side B: accepts writes W_B
+  W_A and W_B may conflict on same keys
+
+Partition heals
+  Replication resumes
+  CR fires for conflicting keys:
+    - LWW: one write silently discarded
+    - Vector clock: both versions surfaced to application
+    - CRDT: automatic merge (if data type supports it)
+```
+
+The key risk: **EC [=EC] convergence takes time**. During the NP, and for a propagation window after healing, reads on either side may return divergent values.
+
+---
+
+### Decision framework: when to prefer A over C
+
+The question isn't philosophical — it maps to concrete operational scenarios.
+
+**Prefer A (EC) when:**
+
+| Condition | Rationale |
+|---|---|
+| **Anomalies are reversible** | Oversold item → issue refund; wrong counter → compensate. If you can fix it post-hoc, A is worth the throughput gain. |
+| **Stale reads are invisible to users** | Social feeds, recommendation engines, analytics dashboards — users don't perceive seconds-old data. |
+| **Write availability is critical to revenue** | An e-commerce site that rejects adds-to-cart during a NP loses sales. EC shopping carts (Dynamo-style) keep selling. |
+| **Global geographic distribution** | SC across continents → 100–300ms per write (speed of light). EC → local latency. |
+| **High write volume, independent keys** | If writes rarely conflict (different users, different keys), EC's CR cost is low — conflicts are rare. |
+| **Degraded-mode tolerance is designed in** | If your system has explicit "degraded mode" UX (e.g., "showing cached results"), A is the right default. |
+
+**Prefer C (SC) when:**
+
+| Condition | Rationale |
+|---|---|
+| **Anomalies are irreversible** | Transferred funds, deleted records, issued certificates. You cannot "un-send" money. |
+| **Multi-entity invariants exist** | Balance ≥ 0, username uniqueness, referential integrity — these require SC to enforce atomically. |
+| **Regulatory auditability** | Financial, medical, legal records require a single authoritative history. |
+| **Conflict semantics are undefined** | ∃ no CR strategy that makes sense → SC is safer than silently wrong EC. |
+| **Coordination is the product** | Leader election, distributed locks, config management (etcd, Zookeeper) — the whole point is a single truth. |
+
+---
+
+### The asymmetric availability insight
+
+A subtlety often missed: **A and C aren't symmetric choices**.
+
+- Loss of C during NP: you may serve **wrong answers** → silent data corruption.
+- Loss of A during NP: you serve **no answers** → visible errors, but data is safe.
+
+∴ for most systems, defaulting to C (returning an error during NP) is the **safer failure mode** — errors are recoverable; silent corruption often isn't discovered until much later, when it's harder to remediate.
+
+**The operability argument for A**: errors during NP require *operators or clients* to handle retries and backoff — which adds complexity to every caller. AP systems push that complexity into the DB layer (CR) instead. Neither is strictly simpler; they locate complexity differently.
+
+---
+
+### Practical heuristic
+
+```
+Ask: "If two users concurrently modify the same data during a partition,
+      can I define a correct merge?"
+
+YES, merge is well-defined  → AP + EC + CR (design the CR explicitly)
+NO, no correct merge exists → CP + SC (pay the latency/availability cost)
+UNSURE                      → default to CP; revisit when you have real
+                              conflict data from production
+```
+
+∑: NPs force CP systems to sacrifice A (minority goes dark, majority continues safely via quorum); AP systems sacrifice C (both sides write, CR resolves divergence post-heal). SB is Raft's primary LE [=LE] risk, mitigated by term numbers and leader leases. Prefer A when anomalies are reversible and stale reads are benign; prefer C when correctness cannot be reconstructed after the fact.
+
+∇lex 12 [SB=split-brain]

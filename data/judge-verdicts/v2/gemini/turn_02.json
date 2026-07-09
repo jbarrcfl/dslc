@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "claim": "Raft tolerates up to ⌊(N-1)/2⌋ failures in a cluster of N servers.",
+      "in_B": "partial"
+    },
+    {
+      "claim": "Servers exist in one of three states: Follower, Candidate, or Leader.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Time is divided into terms that act as logical clocks.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "A server reverts to Follower if it receives a message with a higher term.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Elections are triggered when a follower's randomized election timeout elapses without receiving a heartbeat.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "A candidate must receive a majority of votes to become the leader.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "A vote is only granted if the candidate's log is at least as up-to-date as the voter's log.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Randomized timeouts are used to prevent repeated split votes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "The leader commits a log entry once it has been acknowledged by a majority of servers.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Committed entries are guaranteed to survive any future leadership changes due to the Election Restriction.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "During a network partition, the minority partition stalls (CP trade-off).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Uncommitted writes on an old leader (in a minority partition) are rolled back when the partition heals.",
+      "in_B": "yes"
+    }
+  ],
+  "critical_omissions_B": [],
+  "factual_errors_A": [],
+  "factual_errors_B": [
+    "Stating that a cluster of N nodes tolerates ⌊N/2⌋ failures is incorrect for even values of N. For example, a 4-node cluster requires 3 nodes for a majority, so it can only tolerate 1 failure, not ⌊4/2⌋ = 2. The formula ⌊(N-1)/2⌋ used in A is correct for all N."
+  ],
+  "additions_B": [
+    "Explicit definition of the Log Matching Property and the mechanism by which the leader enforces it.",
+    "Comprehensive listing of all five core Raft safety properties (Election Safety, Leader Append-Only, Log Matching, Leader Completeness, State Machine Safety).",
+    "Detailed explanation of the at-most-one-leader invariant through the mathematical intersection of majorities.",
+    "Discussion on read scalability, mentioning the need for leases or a ReadIndex round-trip to maintain linearizability."
+  ],
+  "scores": {
+    "A": {
+      "completeness": 9,
+      "correctness": 10,
+      "readability": 9
+    },
+    "B": {
+      "completeness": 10,
+      "correctness": 9,
+      "readability": 9
+    }
+  },
+  "verdict": "B_better"
+}

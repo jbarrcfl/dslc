@@ -1,0 +1,104 @@
+## Strong Consistency via Distributed Transactions vs. EC with Conflict Resolution
+
+---
+
+## Strong Consistency: Mechanisms and Costs
+
+**Two-phase commit (2PC)** is the baseline protocol: a coordinator sends `Prepare` to all participants, collects votes, then sends `Commit` or `Abort`. Every participant must acknowledge before progress continues.
+
+Strong consistency [=SC] via distributed transactions [=DT] typically targets **serializability** or **snapshot isolation** — either all operations in a transaction appear atomic across nodes, or reads see a consistent snapshot.
+
+### Latency
+
+DT requires multiple synchronous round-trips across nodes:
+- 2PC: 2 round-trips minimum; with cross-datacenter replication, each adds 50–150 ms.
+- Serializable protocols (e.g., Spanner's TrueTime + 2PC, CockroachDB's MVCC + Raft) add clock-uncertainty waits on top.
+- Contention → lock waits → tail latency spikes. Hot rows serialize every write through a single bottleneck.
+
+### Availability
+
+2PC is a **blocking protocol**: if the coordinator crashes after `Prepare` but before `Commit`, participants hold locks indefinitely until recovery. Three-phase commit (3PC) reduces blocking but introduces new failure modes and higher message complexity. Both still sacrifice availability during network partitions — the CP side of CAP.
+
+### Throughput
+
+Locks + synchronous coordination reduce throughput linearly with contention. Long-running transactions amplify this by holding locks across multiple round-trips.
+
+### Failure blast radius
+
+An aborted DT rolls back all participants atomically — safe, but wasted work grows with transaction scope. Cross-shard DTs that touch many partitions amplify abort risk.
+
+---
+
+## EC with Conflict Resolution [=CR]: Mechanisms and Costs
+
+EC systems let replicas diverge and reconcile later. The choice of CR strategy determines correctness properties.
+
+### CR strategies
+
+| Strategy | Mechanism | When it loses data |
+|---|---|---|
+| Last-write-wins (LWW) | Highest timestamp wins | Always on concurrent writes to same key |
+| Vector clocks | Track causal history per replica | Never loses causality; requires app-layer merge |
+| CRDT | Algebraic merge (join of a lattice) | Never loses data if operations fit CRDT semantics |
+| Application merge | Custom logic at read/write time | As correct as the logic; highest complexity |
+
+**CRDTs** are the gold standard: counters, sets (G-Set, 2P-Set), maps, registers (MV-Register) all merge without coordination. But not every domain maps onto CRDT semantics — unique constraints, foreign keys, and inventory deductions do not.
+
+### Latency and availability
+
+EC writes return after local or partial-quorum acknowledgment → **sub-millisecond local writes** are achievable. No locks, no coordinator, no blocking. Reads may return stale values, but systems like Cassandra let you tune quorum per operation (ONE → fast/stale, QUORUM → slower/fresher, ALL → equivalent to SC at the cost of availability).
+
+### Throughput
+
+No distributed locking → near-linear horizontal scalability. Cassandra and DynamoDB are used precisely because they sustain millions of writes/sec that 2PC-based systems cannot match.
+
+### Failure modes (often underestimated)
+
+- **Write conflicts surface at application layer**: without careful CRDT or merge design, silent data loss via LWW is easy to introduce.
+- **Causal anomalies**: without causal consistency, a user may see a reply before the post it replies to. Fixing this requires vector clocks or causal session guarantees, adding overhead.
+- **Tombstone accumulation**: EC deletions require tombstones (to prevent resurrection after reconciliation), which grow indefinitely without compaction — a real operational burden in Cassandra.
+- **Invariant violations**: EC cannot enforce global uniqueness (e.g., username uniqueness, exactly-one payment). You need a coordination layer (a single-shard CP service, a saga with compensating transactions, or probabilistic de-duplication) — which reintroduces some latency and complexity.
+
+---
+
+## Head-to-Head Tradeoff Map
+
+| Dimension | DT + SC | EC + CR |
+|---|---|---|
+| Correctness | Linearizable/serializable by construction | Invariant-dependent; requires careful CR design |
+| Latency (p99) | High; grows with partition count and geo-distance | Low; local-quorum writes fast |
+| Throughput | Contention-bound | Near-linear with nodes |
+| Availability during partition | Stalls (CP) | Continues (AP) |
+| Cross-entity atomicity | Native (ACID) | Manual (sagas, compensating txns) |
+| Multi-key transactions | Supported | Very hard without coordination |
+| Operational complexity | Coordinator SPOF, deadlock detection | Tombstone management, conflict monitoring |
+| Developer burden | Low (database enforces correctness) | High (CR logic, invariant workarounds) |
+
+---
+
+## When to choose which
+
+**Use SC DTs when**:
+- Invariants *must* hold (financial balances can't go negative, inventory can't oversell).
+- Transactions span multiple entities that must change atomically.
+- Correctness bugs have regulatory or financial consequences.
+- Read-heavy workloads with low write contention (SC reads are cheap; only writes are expensive).
+
+**Use EC + CR when**:
+- Availability and throughput dominate correctness strictness.
+- Domain naturally maps to mergeable data (counters, sets, last-seen timestamps).
+- Operations are idempotent and commutative (CRDT-friendly).
+- Geographic distribution means cross-datacenter 2PC latency is prohibitive.
+- Staleness is acceptable (social feeds, analytics, caches).
+
+---
+
+## Hybrid patterns (practical middle ground)
+
+Most production systems combine both:
+- **Saga pattern**: long-running business transactions decomposed into a sequence of local ACID transactions + compensating transactions for rollback. Avoids distributed locks but requires idempotent compensations.
+- **Read-your-writes + causal sessions + EC writes**: gives users the *feel* of SC (they see their own changes) without global coordination.
+- **Fencing tokens + optimistic concurrency**: use version numbers; reject writes on conflict rather than locking → lower contention than 2PC, stronger than blind LWW.
+- **CP for coordination, AP for data**: e.g., use etcd/Zookeeper to elect a shard owner (LE, from Raft), then let that owner serve EC reads/writes locally — one coordination round, then fast local ops.
+
+∇lex 8 [EC, CRDT, CAP, LE, LR, SC, DT, CR]

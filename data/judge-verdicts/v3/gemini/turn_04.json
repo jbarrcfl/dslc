@@ -1,0 +1,65 @@
+{
+  "claims": [
+    {
+      "claim": "A network partition occurs when healthy nodes are isolated from each other by network failures, causing each to think it is the healthy survivor.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Consensus systems prevent split-brain by requiring a majority quorum (⌊N/2⌋ + 1) for leader election and write commits.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "An isolated leader in a minority partition cannot get majority acknowledgments, so its uncommitted writes are safely discarded when the partition heals.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Odd-numbered cluster sizes are required to prevent even splits that would render the entire cluster incapable of electing a leader.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "In simple primary/backup systems without quorum, partitions lead to split-brain where multiple nodes accept conflicting writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Replication lag accumulates on followers in isolated minority partitions, which must be replayed when the partition heals.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Partially replicated, uncommitted entries from before a partition can be safely overwritten by a new leader to maintain log matching properties.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Choosing CP (Consistency) during a partition means rejecting requests to prevent stale reads or conflicting writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Choosing AP (Availability) during a partition means serving potentially stale data to avoid user-facing errors.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Fencing tokens and epoch-based invalidation are mechanisms to prevent a partitioned, stale leader from corrupting data.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Modern systems offer tunable consistency, allowing per-operation trade-offs (e.g., strong writes, eventual reads) rather than a global binary choice.",
+      "in_B": "yes"
+    }
+  ],
+  "critical_omissions_B": [],
+  "factual_errors_A": [],
+  "factual_errors_B": [],
+  "additions_B": [],
+  "scores": {
+    "A": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 10
+    },
+    "B": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 10
+    }
+  },
+  "verdict": "equivalent"
+}

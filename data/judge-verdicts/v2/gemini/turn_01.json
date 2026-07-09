@@ -1,0 +1,81 @@
+{
+  "claims": [
+    {
+      "claim": "The CAP theorem states a distributed data store can guarantee at most two of Consistency, Availability, and Partition Tolerance simultaneously.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Consistency means every read receives the most recent write or an error (linearizability).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CAP consistency is about read-write recency, not to be confused with ACID consistency which is about invariants.",
+      "in_B": "no"
+    },
+    {
+      "claim": "Availability means every request to a non-failed node receives a non-error response.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Partition Tolerance means the system continues operating despite network partitions.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Network partitions are unavoidable, making Partition Tolerance non-negotiable in real distributed systems.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "The practical trade-off during a partition is between CP (returning errors to maintain consistency) and AP (serving potentially stale data to maintain availability).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CA systems are impractical for distributed systems because they only work without partitions.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Strong consistency requires coordination (e.g., quorum writes), which increases latency.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "AP systems typically rely on eventual consistency.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "AP systems must handle write conflicts using strategies like Last-Write-Wins, Vector Clocks, or CRDTs.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Many modern databases allow tunable consistency per-operation using quorum parameters.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "The PACELC model extends CAP by describing the Latency vs. Consistency trade-off during normal (non-partitioned) operations.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Strong consistency can be achieved at scale using specialized infrastructure, such as Google Spanner with TrueTime.",
+      "in_B": "no"
+    }
+  ],
+  "critical_omissions_B": [],
+  "factual_errors_A": [],
+  "factual_errors_B": [],
+  "additions_B": [
+    "Clarifies that Eventual Consistency still provides specific, useful guarantees such as monotonic reads and causal consistency.",
+    "Highlights that partition duration matters, as CP systems only lose Availability temporarily during the partition.",
+    "Explicitly notes that CAP says nothing about durability or throughput, which must be reasoned about separately (e.g., write-ahead logs, fsync)."
+  ],
+  "scores": {
+    "A": {
+      "completeness": 9,
+      "correctness": 10,
+      "readability": 9
+    },
+    "B": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 10
+    }
+  },
+  "verdict": "B_better"
+}

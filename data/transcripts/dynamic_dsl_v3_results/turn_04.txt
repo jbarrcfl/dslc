@@ -1,0 +1,332 @@
+# Network Partitions, Leader Election, and Replication
+
+## What Is a Network Partition?
+
+A partition is when nodes in a cluster **cannot communicate** — not because they're down, but because the network between them is broken. Each node is healthy and still serving clients but cannot coordinate.
+
+```
+Before partition:
+  ┌─────┐    ✓    ┌─────┐    ✓    ┌─────┐
+  │  A  │◄──────►│  B  │◄──────►│  C  │
+  └─────┘         └─────┘         └─────┘
+  Leader          Follower        Follower
+
+After partition (switch fails between B/C and A):
+  ┌─────┐    ✗    ┌─────┐    ✓    ┌─────┐
+  │  A  │╳╳╳╳╳╳╳│  B  │◄──────►│  C  │
+  └─────┘         └─────┘         └─────┘
+  "Leader"        Can't reach A   Can't reach A
+  (isolated)      Both nodes healthy!
+```
+
+Every node thinks it's the healthy one: from A's view B and C are dead; from B/C's view A is dead.
+
+---
+
+## Partitions and Leader Election
+
+### The Critical Rule: Majority Quorum
+
+All consensus-based systems (Raft, Paxos, ZAB) use **majority quorums** [=MQ] as the partition defense. A leader can only be elected — and only commit writes — with acknowledgment from `⌊N/2⌋ + 1` nodes.
+
+```
+5-node cluster, partition splits into {A} and {B,C,D,E}:
+  {A}          → minority (1/5) → CANNOT elect leader
+  {B,C,D,E}   → majority (4/5) → CAN elect leader
+
+3-node cluster, partition splits into {A} and {B,C}:
+  {A}    → minority (1/3) → CANNOT elect leader
+  {B,C}  → majority (2/3) → CAN elect leader
+```
+
+### Scenario 1: Leader in the Minority Partition
+
+```
+t=0:    A is leader (5-node), partition isolates A
+t=150ms: A sends heartbeats — no responses; B,C,D,E don't receive A's heartbeats
+t=300ms: B's election timer fires; B increments term, gets votes from C,D,E
+         → majority → B becomes leader (term 7)
+t=301ms: B starts heartbeats; B,C,D,E form healthy cluster
+
+Meanwhile, A:
+  A still thinks it's leader (term 6)
+  A accepts client writes
+  A tries to replicate → no responses
+  A CANNOT get majority ack
+  A's writes STUCK — never committed ✓
+
+Partition heals:
+  A receives B's heartbeat (term 7 > term 6)
+  A immediately reverts to follower
+  A's uncommitted writes discarded
+  A syncs log from B
+```
+
+**Key safety property**: A's writes were never committed → no data loss. MQ is the guard.
+
+### Scenario 2: Leader in the Majority Partition
+
+```
+5-node cluster → {A(leader),B,C} and {D,E}
+
+{A,B,C} — majority of 3, can commit writes ✓
+{D,E}   — minority of 2, cannot elect new leader
+          Keep trying; each attempt fails (can't get 3 votes)
+          D,E are READ-ONLY (AP) or UNAVAILABLE (CP)
+
+A,B,C continue normally.
+
+Partition heals:
+  D,E receive A's heartbeat, sync logs from A; cluster reunifies cleanly
+```
+
+### Scenario 3: Even Split
+
+```
+4-node cluster {A,B,C,D} splits into {A,B} and {C,D}
+
+{A,B} — 2/4 — NOT a majority (need 3)
+{C,D} — 2/4 — NOT a majority (need 3)
+
+Neither side can elect a leader.
+Entire cluster becomes unavailable for writes.
+```
+
+**This is why 3, 5, 7 nodes — never 2, 4, 6.**
+
+### Scenario 4: Split-Brain (Without Quorum Protection)
+
+Systems **without** quorum-based protection (e.g., simple primary/backup with no consensus):
+
+```
+2-node primary/backup, partition:
+  Primary A: "Backup dead. Still primary. Accepting writes."
+  Backup  B: "Primary dead. Promoting myself. Accepting writes."
+
+  Client 1 → A: SET x = 100
+  Client 2 → B: SET x = 200
+
+Partition heals: x = ??? (diverged, no clear winner)
+```
+
+**Split-brain** — two nodes believe they're the authority simultaneously. MQ prevents it because only one side can have a majority.
+
+---
+
+## Partitions and Replication
+
+### Replication Lag Accumulates During a Partition
+
+```
+Before partition:
+  Leader A:   log = [1,2,3,4,5]  (committed: 5)
+  Follower B: log = [1,2,3,4,5]  ← in sync
+  Follower C: log = [1,2,3,4,5]  ← in sync
+
+Partition; A continues taking writes, B+C isolated:
+  t=1s:  A: [1..7]    B,C: stuck at [1..5]
+  t=5s:  A: [1..10]   B,C: stuck at [1..5]
+  t=60s: A: [1..500]  B,C: stuck at [1..5]
+
+Partition heals (A still leader):
+  A sends missing entries to B,C
+  B,C catch up — replication lag: 60s of writes to replay
+```
+
+### In-Flight Entries at Partition Time
+
+The subtle danger: entries **partially replicated** when partition struck:
+
+```
+A (leader) sends entry #42 to B,C:
+  B acks #42; C acks #42 → majority ack → A commits #42 ✓
+  (safe — survives any future election)
+
+A sends entry #43 to B,C:
+  B acks #43; C's message lost (partition) → 1/3 ack (not majority)
+  → A does NOT commit #43; A now isolated
+
+B elected new leader:
+  B has #43 (uncommitted) in log
+  B gets new client write → entry #43' (may overwrite #43!)
+  #43' committed with C's vote
+  → B,C have #43' at index 43; A had #43 at index 43
+
+Partition heals:
+  A reverts to follower; A's entry #43 OVERWRITTEN by #43'
+  → A loses its uncommitted write ✓ (correct behavior)
+```
+
+Raft's **log matching property**: once committed, an entry is immutable. Only uncommitted entries can be overwritten.
+
+---
+
+## Availability vs. Consistency
+
+### Consistency (CP): Refuse Requests
+
+```
+Partition detected → minority nodes say:
+  "Cannot confirm I have latest data. Returning error rather than risk stale data."
+
+Client: GET x
+Node D (minority): ERROR: "Not enough replicas available" or timeout
+```
+
+**When CP is right:**
+- Financial transactions (must not double-spend)
+- Inventory (must not oversell)
+- Distributed locks / leader election coordination
+- Configuration management (wrong config can cascade failures)
+- Auth / authorization (wrong permissions = security breach)
+
+**Cost**: During partition, a fraction of nodes stop serving. Users see errors.
+
+### Availability (AP): Serve Potentially Stale Data
+
+```
+Partition detected → minority nodes say:
+  "Serving best data I have, even if stale."
+
+Client: GET x
+Node D (minority): x = 47  (might be stale by seconds or minutes)
+```
+
+**When AP is right:**
+- Social feeds (30s vs. 5s stale — users don't care)
+- Product catalog reads (price $0.01 off briefly)
+- User preferences / UI settings (stale dark mode toggle is fine)
+- Analytics / counters (approximate values acceptable)
+- Shopping cart reads (better to show stale cart than error)
+- DNS (always eventually consistent by design)
+
+**Cost**: Users may read stale data during partition; writes may conflict.
+
+---
+
+## Decision Framework
+
+```
+1. Can two users simultaneously see conflicting results and cause real harm?
+   ├── YES → CP (banking, inventory, auth)
+   └── NO  → consider AP
+
+2. Is user experience significantly worse with an error vs. slightly stale data?
+   ├── YES → AP (social feed, cart, settings)
+   └── NO  → CP (if correctness matters more)
+
+3. How long does a typical partition last in your infrastructure?
+   ├── Seconds (same datacenter)  → CP practical (short outage window)
+   └── Minutes/hours (cross-region) → AP likely necessary for UX
+
+4. Can you write compensating logic for conflicts?
+   ├── YES → AP with conflict resolution (e-commerce, collaborative apps)
+   └── NO  → CP (conflict resolution too complex or risky)
+
+5. Is this a coordination primitive (locks, elections, config)?
+   └── ALWAYS CP — a broken lock that still grants access is worse than no lock
+```
+
+---
+
+## Real-World Decisions by System
+
+| System / Use Case | Choice | Rationale |
+|---|---|---|
+| Bank ledger | **CP** | Never double-spend; errors better than wrong balances |
+| Airline seat booking | **CP** | Overselling is a business/legal problem |
+| DNS | **AP** | Stale DNS for minutes fine; DNS unavailability is catastrophic |
+| Google Docs collaborative edit | **AP** + CRDT | Must accept writes offline; merge on reconnect |
+| Distributed lock (etcd) | **CP** | Lock granting to two nodes simultaneously is useless |
+| Product search results | **AP** | Stale results fine; search down kills revenue |
+| User authentication | **CP** | Can't allow stale "access granted" after revocation |
+| Shopping cart | **AP** | Amazon's famous decision — stale cart better than error |
+| Kafka consumer offsets | **CP** | Wrong offset = reprocess or miss messages = data integrity issue |
+| CDN edge cache | **AP** | Intentionally stale; TTL controls staleness |
+| Stock price display | **AP** | Traders use dedicated feeds; display can be slightly stale |
+| Trade execution | **CP** | Stale price = wrong trade = financial loss |
+
+---
+
+## The Spectrum: Not Binary
+
+Modern systems offer **tunable consistency** — choose per-operation:
+
+```
+          ◄── More Available ──────────── More Consistent ──►
+
+Cassandra: ONE ── LOCAL_QUORUM ── QUORUM ── ALL
+DynamoDB:  Eventually Consistent ─────── Strongly Consistent
+MongoDB:   w:0 ── w:1 ── w:majority ── readConcern:linearizable
+Spanner:   Snapshot reads ─────────── Strong reads
+```
+
+**Pattern — strong consistency for writes that matter, AP for read-heavy reads:**
+
+```
+Write flow (strong):
+  User changes profile → QUORUM write (majority ack) → confirmed
+
+Read flow (eventual):
+  Other users view profile → LOCAL read (fast, may be 100ms stale)
+  → No one notices 100ms stale for a profile picture
+```
+
+---
+
+## Practical Partition Handling Patterns
+
+### 1. Fencing Tokens
+
+Prevent stale leaders from causing damage even if they don't realize they're partitioned:
+
+```
+Leader gets token #47 from lock service.
+Leader sends write: "write X, token=47"
+Storage: "Current token is #48 (new leader exists) → REJECT"
+→ Old leader's writes fenced out even without knowing it was demoted
+```
+
+### 2. Epoch-Based Invalidation
+
+```
+Each leader term = an epoch.
+All RPCs carry epoch number.
+Any node receiving lower-epoch RPC rejects it.
+→ Old leader's messages automatically ignored by all nodes
+```
+
+### 3. Read-Your-Writes (Session Consistency)
+
+Guarantee **you** see your own writes, even if others don't immediately:
+
+```
+User updates bio → write to primary
+User reads bio immediately → route to primary or use version token
+Other users → may read stale replica for minutes (fine)
+→ Writer never sees edit "disappear"; others are fine with lag
+```
+
+### 4. Circuit Breaker on Partition Detection
+
+```
+Detect partition → open circuit breaker
+  → Route writes to local durable queue
+  → Serve reads from local cache (stale but available)
+  → Partition heals → replay queue → reconcile
+
+Used by: mobile apps, edge nodes, offline-first systems
+```
+
+---
+
+## Key Takeaways
+
+1. **MQ prevents split-brain**: a node that can't reach a majority cannot commit — fundamental partition safety mechanism.
+2. **Odd cluster sizes**: always 3, 5, or 7 — even splits mean no majority anywhere → total write unavailability.
+3. **Only uncommitted writes are at risk**: committed entries (majority ack'd) survive any future leadership change; Raft's election restriction guarantees this.
+4. **Minority partitions become unavailable for writes** in CP — correct behavior, not a bug.
+5. **Prefer CP** when incorrect data causes financial loss, security breach, or business-logic violations that can't be undone cheaply.
+6. **Prefer AP** when errors/blocking are more disruptive than briefly stale data, or when conflicts are naturally resolvable (CRDTs, LWW, user-visible merge).
+7. **Tunable consistency per operation** is the mature answer — match consistency level to each operation's semantic requirements, don't pick one mode globally.
+8. **Partitions are inevitable** — every system must have an explicit policy for what it does when they occur.

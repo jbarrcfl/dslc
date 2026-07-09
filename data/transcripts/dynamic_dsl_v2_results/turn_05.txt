@@ -1,0 +1,179 @@
+## Distributed Key-Value Store Design
+
+---
+
+## System Overview
+
+**Name**: KratoKV (for reference)
+**Goal**: tunable consistency per operation, Raft-based SC replication, EC fallback with bounded staleness, explicit fault-tolerance guarantees.
+
+---
+
+## Layer Architecture
+
+```
+┌─────────────────────────────────────────┐
+│           Client SDK                    │  session tracking, retry, routing hints
+├─────────────────────────────────────────┤
+│           Router Layer                  │  consistent hashing, shard map cache
+├──────────┬──────────┬───────────────────┤
+│ Shard 0  │ Shard 1  │  Shard N          │  Raft group per shard
+│ [L F F]  │ [L F F]  │  [L F F]          │  L=leader, F=follower
+├──────────┴──────────┴───────────────────┤
+│        Storage Engine (per node)        │  LSM tree + write-ahead log
+└─────────────────────────────────────────┘
+```
+
+---
+
+## Component Design
+
+### 1. Sharding — Consistent Hashing [=CH]
+
+- Key space mapped to a ring; each shard owns a range.
+- CH with **virtual nodes** (vnodes): each physical node owns multiple non-contiguous ring segments → even load distribution, smaller rebalancing on node add/remove.
+- Shard map stored in a dedicated **metadata shard** (itself a Raft group); all routers cache it with a TTL and re-fetch on routing miss.
+- On shard split (load-triggered): atomic ownership transfer via Raft log entries on both old and new shards; router detects via metadata shard.
+
+### 2. Replication — Raft per Shard
+
+- Replication factor [=RF]: default 3 (tolerates 1 failure), 5 for critical data (tolerates 2).
+- Each shard runs an independent Raft group. LE is isolated per shard — one shard's election storm doesn't affect others.
+- **Pre-vote phase** (Raft extension): before a follower increments its term and triggers a real election, it first checks whether it *could* win a majority vote. This prevents disruptive elections from partitioned nodes that rejoin with stale terms but valid logs.
+- **Leader leases**: leader obtains a time-bounded lease (< election timeout) from quorum. Within the lease, it can serve linearizable reads locally without a round-trip — eliminates read latency for SC reads under stable conditions.
+
+### 3. Storage Engine
+
+- **Write-ahead log [=WAL]** per node: every mutation appended to WAL before applying to the LSM tree. Raft log *is* the WAL for uncommitted entries; on commit, entries are applied to the state machine (LSM).
+- **LSM tree** (RocksDB-style): write-optimized, compaction handles space reclamation. Tombstones needed for deletes in EC mode (resurrection prevention).
+- **MVCC** (multi-version concurrency control [=MVCC]): each write creates a new version keyed by `(key, Raft log index)`. Enables snapshot reads, bounded-staleness reads, and point-in-time recovery without read locks.
+
+### 4. Consistency Modes (per-operation)
+
+| Mode | Mechanism | Guarantee | Latency |
+|---|---|---|---|
+| `LINEARIZABLE` | Leader read + lease or ReadIndex | No stale reads ever | leader RTT |
+| `SERIALIZABLE` | Leader read, no lease needed | Reads ordered with writes | leader RTT |
+| `BOUNDED_STALENESS(Δ)` | Follower read if lag ≤ Δ ms | At most Δ ms stale | local |
+| `EVENTUAL` | Any replica, no lag check | May be arbitrarily stale | local |
+| `SESSION` | Read-your-writes via session token | Client sees own writes | local if possible |
+
+**Session tokens**: client SDK holds a `(shard_id, log_index)` pair per shard after each write. On read, the router forwards the token; followers serve the read only if their applied index ≥ token index, else redirect to leader.
+
+---
+
+## CAP Tradeoff Handling
+
+KratoKV makes CAP decisions **per-request**, not per-system:
+
+- `LINEARIZABLE` / `SERIALIZABLE` → **CP**: during NP, the minority shard stalls; requests block until LE succeeds on the majority side or the client times out and receives an error. No stale data ever served.
+- `BOUNDED_STALENESS` / `EVENTUAL` → **AP**: follower serves requests even during NP; client may receive data up to Δ ms (or unboundedly) stale. Writes succeed on any reachable replica and propagate async.
+
+For AP writes during NP: the shard leader on the majority side continues accepting writes. Minority-side followers that receive writes (if the client is misconfigured or routing is stale) buffer them locally with a **conflict tag** and reject them — they cannot commit without quorum. This prevents SB writes.
+
+---
+
+## Consensus Failure Handling
+
+### Leader Crash
+
+1. Followers detect missing heartbeats after election timeout (150–300 ms, randomized per node).
+2. Pre-vote phase: candidate solicits pre-votes; proceeds only if it would win.
+3. LE completes; winner guaranteed to have all committed entries (Raft election restriction).
+4. New leader sends a no-op entry to commit any entries from the prior term that reached quorum but were not yet committed (Raft's leader completeness property requires this to advance the commit index).
+5. FT from prior turns invalidates stale leader: any external resource (storage, lock service) rejects writes from an old leader's FT epoch.
+
+### Follower Crash
+
+- Leader retries `AppendEntries` indefinitely; other followers are unaffected.
+- On rejoin: if the follower is within the `max_log_retention` window, it receives incremental log replay. If too far behind, leader sends a **snapshot** (full state machine snapshot at a committed log index) followed by incremental entries. Snapshot transfer is rate-limited to avoid saturating the leader's network.
+
+### Coordinator/Router Crash
+
+- Routers are stateless; clients retry any router. Shard map is cached by all routers from the metadata shard.
+- If the metadata shard leader crashes, LE proceeds within that shard (it's also a Raft group). Stale shard maps cause routing misses, not data corruption; nodes return `MOVED` errors redirecting clients.
+
+### Network Partition
+
+See previous turns; key additions here:
+- **Minority shard**: stalls for SC reads/writes; serves EC reads with a staleness warning header.
+- **Majority shard**: elects new leader if needed, continues all operations.
+- **On heal**: minority nodes sync via LR; uncommitted entries overwritten by majority log. MVCC versions created during NP by stale EC reads are kept (they're read-only snapshots); the canonical write log is restored from the majority.
+
+---
+
+## Replication Lag [=RL] Handling
+
+RL occurs when a follower's applied log index lags behind the leader's commit index. Sources: slow disk, GC pauses, saturated network, snapshot transfer in progress.
+
+### Measurement
+
+Every follower reports its `applied_index` and `last_contact_time` to the leader via heartbeat ACKs. Leader computes lag in ms and in log entries. Exposed as metrics: `raft_follower_lag_ms`, `raft_follower_lag_entries`.
+
+### Routing decisions based on RL
+
+```
+Client requests BOUNDED_STALENESS(Δ=100ms):
+  Router checks each follower's RL
+  If follower_lag_ms ≤ 100 → serve from follower
+  Else → redirect to leader (or another follower within Δ)
+```
+
+### RL under sustained load
+
+If a follower's lag grows past a configurable threshold (`lag_eviction_threshold`, e.g., 5 seconds), it is marked **degraded** and removed from serving BOUNDED_STALENESS reads. It continues to receive LR and re-enters the serving pool once lag drops back below threshold.
+
+### ReadIndex (linearizable follower reads without lease)
+
+When leases are unavailable (clock skew too high), a follower can still serve linearizable reads via **ReadIndex**:
+1. Follower asks leader for current commit index.
+2. Leader confirms it's still leader by sending a heartbeat; returns commit index.
+3. Follower waits until it has applied ≥ that index, then serves the read.
+Cost: one extra RTT to leader, but avoids serving stale data.
+
+---
+
+## Fault-Tolerance Guarantees
+
+### Quantified guarantees (RF = 3 unless noted)
+
+| Failure type | Tolerated? | Impact | Recovery |
+|---|---|---|---|
+| 1 node crash (RF=3) | Yes | Shard serves at reduced redundancy | Auto on rejoin |
+| 2 node crash (RF=3) | No — quorum lost | SC writes blocked; EC reads from surviving node | Manual intervention or RF=5 |
+| 2 node crash (RF=5) | Yes | Continues fully | Auto |
+| Leader crash | Yes | ~150–500 ms LE downtime | Auto |
+| NP, minority ≤ 1 node | Yes | Minority stalls; majority continues | Auto on heal |
+| NP, even split (RF=4) | No — neither side has majority | Both sides stall for SC | RF must be odd |
+| Disk failure (with WAL) | Yes | Node replaced; snapshot restored | Auto |
+| SB (fenced by FT) | Yes (prevented) | Old leader self-demotes | Auto |
+| RL < Δ | Yes | BOUNDED_STALENESS reads degrade to leader | Auto reroute |
+| Total datacenter loss | Yes (if RF spans ≥3 DCs) | One DC can be majority | Geo-distribution required |
+
+### Durability guarantee
+
+A write is **durable** (survives RF/2 simultaneous node crashes) the moment the leader returns success — it has been appended to the Raft log on a majority of nodes, each of which has fsynced to WAL before acknowledging. No committed write is ever lost unless more than RF/2 nodes lose their WAL simultaneously (hardware RAID or cloud storage mitigates this).
+
+### Consistency guarantee under failure
+
+- No committed write is ever rolled back.
+- No two nodes apply conflicting entries at the same log index (Log Matching Property).
+- A linearizable read never returns a value older than the most recent committed write visible before the read was issued.
+
+### Availability SLA
+
+Under no failures and stable NP-free network:
+- p50 write latency: 1 intra-DC RTT + WAL fsync (~1–5 ms).
+- p99 write latency: ≤ 20 ms intra-DC (dominated by fsync jitter).
+- LE recovery time: 150–600 ms (randomized timeout + election + no-op commit).
+- Snapshot recovery time: proportional to state machine size / network bandwidth; bounded by `max_snapshot_transfer_rate` config.
+
+---
+
+## What This Design Does NOT Guarantee
+
+- **Cross-shard SC transactions**: multi-key ACID across different shards requires 2PC over multiple Raft groups (DT), which adds coordinator failure risk. KratoKV provides single-key linearizability and multi-key EC; cross-shard SC requires an optional saga/2PC layer on top.
+- **Zero downtime during LE**: the ~150–500 ms LE window is a hard lower bound with Raft. Mitigations (leader stickiness, pre-vote, leases) reduce frequency and duration but cannot eliminate it.
+- **Linearizability during NP on the minority side**: by design. That's the CP choice. Clients must handle `UNAVAILABLE` errors and retry or degrade to EC mode.
+
+∇lex 14 [EC, CRDT, CAP, LE, LR, SC, DT, CR, NP, SB, FT, CH, RF, WAL, MVCC, RL]

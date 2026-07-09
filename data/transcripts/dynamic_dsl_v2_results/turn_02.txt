@@ -1,0 +1,84 @@
+## Raft Consensus Algorithm
+
+Raft is designed around **understandability** — it decomposes consensus into three largely independent subproblems: leader election [=LE], log replication [=LR], and safety.
+
+---
+
+## Core model
+
+Raft uses a **replicated log**: all nodes must agree on the same sequence of commands. One node is elected **leader** at all times; all writes go through it. Other nodes are **followers**. A node that times out becomes a **candidate**.
+
+Terms are Raft's logical clock — a monotonically increasing integer that advances with each election. Every RPC carries the sender's term; stale nodes update themselves on receipt.
+
+---
+
+## Leader Election
+
+**Trigger**: a follower hasn't heard from a leader within the *election timeout* (randomized, typically 150–300 ms). Randomization is critical — it breaks symmetry so not all followers time out simultaneously, avoiding split-vote loops.
+
+**Process**:
+1. Follower increments its term, transitions to candidate, votes for itself.
+2. Sends `RequestVote` RPCs to all peers.
+3. A peer grants its vote only if:
+   - It hasn't voted in this term yet, **and**
+   - The candidate's log is at least as up-to-date as the peer's (by comparing last log index and term — this is the *election restriction*).
+4. Candidate wins on **majority (quorum)** vote → becomes leader, immediately sends heartbeats to suppress new elections.
+
+**Split vote**: if no candidate wins majority, the term times out and a new election begins. Randomized timeouts make repeated splits statistically rare.
+
+### Why majority matters for safety
+
+With N nodes, a majority is ⌊N/2⌋ + 1. Any two majorities overlap by at least one node, so no two leaders can be elected in the same term — the **at-most-one-leader invariant** holds.
+
+---
+
+## Log Replication
+
+Once elected, the leader:
+1. Accepts client writes as new log entries (not yet committed).
+2. Sends `AppendEntries` RPCs (also serves as heartbeat) to all followers.
+3. Marks the entry **committed** once a majority acknowledges it.
+4. Applies the entry to its state machine; notifies followers in subsequent RPCs so they commit too.
+
+**Consistency guarantee**: LR [=LR] preserves the *Log Matching Property* — if two logs have an entry with the same index and term, all preceding entries are identical. Leaders enforce this by including the index/term of the entry immediately before each new batch; followers reject mismatches and the leader walks back to find the divergence point.
+
+---
+
+## Fault Tolerance
+
+### Leader failure
+A follower election timeout fires → new LE begins. The election restriction ensures only a node with the most up-to-date committed log can win, so **no committed entry is ever lost**.
+
+### Follower failure
+Leader simply retries `AppendEntries` indefinitely. No committed writes are lost since majority already acknowledged them.
+
+### Network partition
+- The minority partition cannot elect a leader (can't reach majority) → it stalls (CP behavior — this is Raft's deliberate CAP choice).
+- The majority partition elects a new leader after timeout.
+- Any old leader in the minority discovers a higher term when the partition heals → demotes itself to follower.
+- Minority nodes' uncommitted entries are overwritten to match the new leader's log (they were never committed, so no safety violation).
+
+### Tolerable failures
+A cluster of N nodes tolerates ⌊N/2⌋ failures. Common deployments: 3-node (tolerates 1 failure), 5-node (tolerates 2).
+
+---
+
+## Safety properties Raft guarantees
+
+| Property | Mechanism |
+|---|---|
+| Election Safety | At most one leader per term via majority vote |
+| Leader Append-Only | Leaders never overwrite/delete their own log |
+| Log Matching | Index+term uniquely identifies a log prefix |
+| Leader Completeness | Elected leader always has all committed entries (election restriction) |
+| State Machine Safety | All nodes apply the same entries in the same order |
+
+---
+
+## Key tradeoffs vs. Paxos
+
+Raft is **not faster** than Paxos — both require one round-trip for LR under normal operation. Raft's advantage is that its strong leader model (all reads/writes through leader) simplifies reasoning but creates a **leader bottleneck**: all traffic flows through one node. Multi-Raft (sharding across multiple independent Raft groups, each with its own leader) is the standard mitigation — used in TiKV, CockroachDB, etcd.
+
+**Read scalability caveat**: follower reads are possible but require either a lease mechanism or a `ReadIndex` round-trip to confirm the leader hasn't been superseded, to avoid returning stale data and violating linearizability.
+
+∇lex 5 [EC, CRDT, CAP, LE, LR]

@@ -1,0 +1,104 @@
+## Raft Consensus Algorithm
+
+Raft was designed as a more **understandable** alternative to Paxos, decomposing the consensus problem into three semi-independent subproblems:
+
+1. **Leader election** [=LE]
+2. **Log replication** [=LR]
+3. **Safety**
+
+---
+
+### Core structure
+
+A Raft cluster has *N* nodes, tolerating up to **⌊(N-1)/2⌋ failures** — ∴ you need a majority (quorum) for any decision. Nodes occupy one of three roles:
+
+| Role | Responsibility |
+|---|---|
+| **Leader** | Handles all client writes; drives LR |
+| **Follower** | Passive; responds to leader/candidate RPCs |
+| **Candidate** | Temporarily active during LE |
+
+---
+
+### Fault tolerance [=FT] mechanism
+
+FT is achieved through **replicated state machines**: every node maintains an identical ordered log. Progress requires only a **majority quorum**, not all nodes. A cluster of 5 tolerates 2 simultaneous failures; a cluster of 3 tolerates 1.
+
+---
+
+### 1 — Leader Election
+
+Time is divided into **terms** (monotonically increasing integers) — Raft's logical clock.
+
+**Trigger**: A follower starts an election when its *election timeout* elapses (~150–300ms randomized) without receiving a heartbeat from the leader.
+
+**LE process**:
+1. Candidate increments its term, votes for itself, sends `RequestVote` RPCs.
+2. A node grants its vote iff:
+   - The candidate's term ≥ node's current term, **AND**
+   - The candidate's log is *at least as up-to-date* as the voter's log (prevents electing a stale node).
+3. Candidate receiving votes from a **majority** → becomes leader.
+4. New leader immediately sends heartbeats to suppress further elections.
+
+**Why randomized timeouts?** They break symmetry — without randomization, all followers would simultaneously become candidates, splitting votes indefinitely. Randomization makes simultaneous candidacy rare; the first to time out usually wins.
+
+**Split votes**: If no majority is achieved (rare w/ randomization), the term expires, a new term begins, and LE restarts.
+
+**LE's role in FT**: When the leader crashes, a new LE completes within 1–2 election timeouts (~300–600ms). The cluster is unavailable during this window — this is Raft's primary latency cost for FT. Since Raft is CP (from our CAP discussion), this is the expected A sacrifice during failure.
+
+---
+
+### 2 — Log Replication
+
+Once elected, the leader owns all write authority:
+
+```
+Client → Leader
+         Leader appends entry to local log (uncommitted)
+         Leader sends AppendEntries RPC to all followers in parallel
+         Majority ACKs → Leader commits entry
+         Leader applies to state machine, returns to client
+         Next heartbeat notifies followers to commit
+```
+
+**Key safety invariant** — the *Log Matching Property*:
+> ∀ two logs with an entry at the same index and term → the logs are identical up to that index.
+
+∵ the leader never overwrites its own log and followers always replicate from the leader, logs converge.
+
+**Handling slow/failed followers**: The leader tracks `nextIndex` per follower. If a follower's log diverges (e.g., after recovering from crash), the leader walks back `nextIndex` until finding the matching prefix, then replays missing entries. No manual intervention needed.
+
+---
+
+### 3 — Safety Guarantee
+
+The **Election Safety** property ensures at most one leader per term. The **Leader Completeness** property ensures a newly elected leader always has all committed entries — guaranteed by the vote-granting rule (only vote for candidates with up-to-date logs).
+
+Together: committed entries are **never lost**, even across leader failures.
+
+---
+
+### FT summary
+
+```
+Node failure  → quorum still achievable → cluster continues
+Leader crash  → LE triggers → new leader elected in ~1 RTT
+NP            → minority partition becomes unavailable (CP)
+              → majority partition elects new leader, continues
+Network heal  → minority nodes' logs repaired via LR catch-up
+```
+
+---
+
+### Raft vs. Paxos
+
+| Dimension | Raft | Paxos |
+|---|---|---|
+| Understandability | High (explicit LE, strict leader) | Low (multi-phase, symmetric) |
+| Leader | Single strong leader | Can have multiple proposers |
+| LR | Strictly sequential from leader | More flexible, harder to implement |
+| Used in | etcd, CockroachDB, TiKV, Consul | Chubby, some Spanner internals |
+
+∑: Raft achieves FT by requiring a quorum for every decision, electing a single authoritative leader via randomized timeouts, and repairing divergent logs deterministically — all without global coordination beyond a majority of nodes.
+
+∇lex 7 [LE=leader election, LR=log replication, FT=fault tolerance]

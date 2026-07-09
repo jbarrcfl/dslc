@@ -1,0 +1,255 @@
+## Distributed Key-Value Store Design: "Kvault"
+
+**Design target**: A tunable-consistency key-value store [=KVS] supporting both SC reads/writes and EC reads/writes per-request, with explicit FT guarantees for NP, consensus failures, and replication lag [=RL].
+
+---
+
+### 1. Architecture overview
+
+```
+┌─────────────────────────────────────────────────┐
+│                  CLIENT LAYER                   │
+│  SDK with consistency-level selector per call   │
+└────────────────┬────────────────────────────────┘
+                 │
+┌────────────────▼────────────────────────────────┐
+│               ROUTER TIER                       │
+│  Stateless; consistent hashing → shard routing  │
+│  Gossip-based membership table                  │
+└──┬─────────────┬──────────────┬─────────────────┘
+   │             │              │
+┌──▼──┐       ┌──▼──┐       ┌──▼──┐
+│ S1  │       │ S2  │       │ S3  │   ← Shards
+│ N1  │       │ N4  │       │ N7  │   ← Raft groups
+│ N2  │       │ N5  │       │ N8  │     (per shard)
+│ N3  │       │ N6  │       │ N9  │
+└─────┘       └─────┘       └─────┘
+```
+
+**Each shard** is an independent Raft group of 3 or 5 nodes. Shards are the unit of LE [=LE], LR [=LR], and FT [=FT]. Cross-shard DT [=DT] uses a coordinator-side saga (not 2PC [=2PC], avoiding the blocking problem).
+
+---
+
+### 2. Data partitioning
+
+**Consistent hashing [=CH]** maps keys to shard owners:
+
+```
+hash(key) → position on ring → nearest shard token
+```
+
+CH benefits:
+- Adding/removing shards rebalances only ~K/N keys (K=keys, N=nodes) — not a full reshuffle.
+- Virtual nodes (vnodes) per shard → even distribution despite heterogeneous hardware.
+- Router tier is stateless ∵ it recomputes CH on each request from the shared membership table.
+
+**Shard sizing**: target 10–50GB per shard to keep Raft log replay manageable after failures. Shard splitting is triggered at 80% capacity — the shard leader coordinates the split by transferring half the keyspace to a new Raft group.
+
+---
+
+### 3. Storage engine (per node)
+
+**Write-ahead log [=WAL]** + **LSM tree** (Log-Structured Merge):
+
+```
+Write → WAL append (durable) → memtable (in-memory)
+                             → async compaction to SSTable files
+
+Read  → memtable (L0) → L1 SSTables → L2 SSTables → ...
+        (bloom filter per level eliminates dead-end seeks)
+```
+
+WAL provides crash recovery: on restart, replay WAL to reconstruct memtable state. WAL is also the Raft log's persistence layer — Raft entries *are* WAL entries, eliminating double-write.
+
+**MVCC [=MVCC]** (Multi-Version Concurrency Control): each write creates a new version tagged with a hybrid logical clock [=HLC] timestamp (physical time + logical counter). Old versions are retained for:
+- Snapshot reads (consistent point-in-time views)
+- EC reads that tolerate bounded staleness
+- Cross-shard DT consistency (transactions read a snapshot at a given HLC)
+
+MVCC garbage collection runs async, purging versions older than `max_staleness_window` (configurable, default 5 minutes).
+
+---
+
+### 4. Replication & consistency model
+
+**Tunable consistency** per-operation via `ConsistencyLevel` header:
+
+| Level | Mechanism | Guarantee | Latency |
+|---|---|---|---|
+| `STRONG` | Quorum write + linearizable read (leader lease) | Linearizable | 2 RTTs |
+| `BOUNDED_STALE` | Local write + read from any replica ≤ T seconds stale | Bounded staleness | 1 RTT |
+| `SESSION` | Write quorum; read from replica that saw your last write | Read-your-writes | 1–2 RTTs |
+| `EVENTUAL` | Local write, async propagation, EC | EC | Sub-ms local |
+
+**Write path (STRONG)**:
+```
+1. Client → Router → Shard leader (via CH)
+2. Leader appends to Raft log (WAL)
+3. Leader sends AppendEntries to followers in parallel
+4. Majority ACKs → leader commits, applies to LSM, returns to client
+5. Remaining followers receive commit on next heartbeat
+```
+
+**Write path (EVENTUAL)**:
+```
+1. Client → any replica in shard (coordinator for this write)
+2. Coordinator writes locally, ACKs client immediately
+3. Coordinator propagates async to other replicas
+4. CR resolves conflicts via HLC-based LWW or CRDT (per key-type metadata)
+```
+
+---
+
+### 5. Handling NP
+
+**CP path (STRONG writes)**:
+
+```
+Partition fires:
+  Majority partition: Raft quorum intact → continues writes
+  Minority partition: no quorum → leader cannot commit
+    → minority leader detects timeout on follower ACKs
+    → steps down to follower state
+    → new LE fires on majority side
+    → clients routed to minority: receive UNAVAILABLE error
+
+Router detects partition via gossip [=GP] membership failure:
+  GP marks minority nodes as SUSPECT → DEAD (after 3 missed heartbeats)
+  Router re-routes only to majority-confirmed nodes
+```
+
+**AP path (EVENTUAL writes)**:
+
+```
+Partition fires:
+  Both sides accept writes independently
+  HLC timestamps on each write (NTP-synced + logical counter)
+
+Partition heals:
+  Replication resumes; anti-entropy reconciliation kicks in:
+    Each node exchanges Merkle tree digests of its keyspace
+    Differences identified at O(log N) depth
+    Missing/conflicting entries replicated and CR applied
+  For LWW keys: higher HLC timestamp wins
+  For CRDT keys: merge is deterministic (G-counter, OR-Set, etc.)
+  For application-CR keys: conflict objects surfaced to app callback
+```
+
+**SB [=SB] prevention (even in AP path)**:
+- AP mode does not use Raft LE for writes — no single leader → no SB.
+- RL can accumulate during long partitions. Kvault tracks **divergence depth** per key: if a key's version diverges by >D versions (configurable), it is flagged for mandatory SC CR on next access to prevent unbounded divergence.
+
+---
+
+### 6. Handling RL
+
+RL is unavoidable in async replication. Kvault's mitigations:
+
+**1. Bounded staleness tracking**:
+```
+Each replica tracks: last_replicated_timestamp (HLC)
+Router queries this before routing BOUNDED_STALE reads:
+  Only routes to replicas where now - last_replicated_timestamp ≤ T
+  If no replica satisfies T: escalates to STRONG (with client notification)
+```
+
+**2. Read-repair**:
+```
+On any read: coordinator fetches value from quorum
+  If versions differ → immediately replicate the newer version to lagging nodes
+  Return newest version to client
+  Cost: background write; latency neutral (parallel fetch already needed)
+```
+
+**3. Anti-entropy via Merkle trees**:
+```
+Each shard node runs anti-entropy daemon every 30s:
+  Build Merkle tree over its keyspace (hash of key-value pairs per subtree)
+  Exchange root hash with peer nodes
+  Walk tree to find divergent subtrees → sync only differing keys
+  O(diff_size × log N) cost vs. O(keyspace) for naive full sync
+```
+
+**4. RL monitoring**:
+```
+Metric: replication_lag_p99 per shard
+Alert threshold: configurable (default: 500ms)
+Auto-action at threshold breach:
+  Throttle EVENTUAL writes to that shard → create backpressure
+  Promote RL-lagging replica to SUSPECT in GP membership
+  If lag > max_lag_window: remove replica from read-eligible set
+```
+
+---
+
+### 7. Cross-shard DT (saga pattern, not 2PC)
+
+Kvault avoids 2PC's blocking problem by using **sagas**:
+
+```
+TX: transfer funds from Account A (Shard 1) to Account B (Shard 3)
+
+Forward steps:
+  T1: Debit A by X (STRONG write, Shard 1) → success
+  T2: Credit B by X (STRONG write, Shard 3) → success → DONE
+
+Compensation (if T2 fails):
+  C1: Credit A by X (compensating TX on Shard 1) → rollback
+
+Saga coordinator: stateless function, persists saga log to a metadata shard
+  On coordinator failure: saga log is replayed by next coordinator instance
+  Idempotency keys on each step prevent double-application on replay
+```
+
+**Isolation caveat**: sagas provide **ACI** but not **I** (isolation) — a concurrent reader can see A debited but B not yet credited. ∴ sagas are suitable for **long-lived business transactions** where intermediate states are acceptable, not for strict serializability.
+
+---
+
+### 8. FT guarantees
+
+| Failure | STRONG path | EVENTUAL path |
+|---|---|---|
+| **Single node crash** | Raft continues (quorum intact); node rejoins via LR catch-up on recovery | Async replication continues to remaining nodes; healed node syncs via Merkle anti-entropy |
+| **Leader crash** | LE completes in ~1–2 election timeouts (300–600ms); no committed data lost | No leader → no LE disruption; no impact |
+| **NP (minority)** | Minority returns UNAVAILABLE; majority continues with full guarantees | Both sides accept writes; CR on heal |
+| **NP (majority)** | All writes halt (no quorum anywhere) | Writes continue on all nodes; deeper divergence on heal |
+| **RL > threshold** | STRONG reads are unaffected (quorum read, not replica read) | BOUNDED_STALE reads escalate to STRONG or return error |
+| **Disk failure** | Node rebuilds from leader snapshot + LR replay | Node rebuilds via anti-entropy from peers |
+| **Datacenter loss** | Cross-DC Raft group (5 nodes, 2 DCs + tiebreaker) survives loss of 1 DC if ≥3 nodes remain | Cross-DC EC continues; CR handles divergence |
+
+**Durability guarantee**: a STRONG write is durable as long as ≥1 node in the majority survives with its WAL intact — ∵ MVCC versions on disk survive crashes (WAL is fsync'd before leader ACK).
+
+**Recovery time objectives**:
+```
+Leader failover (LE):        ~300–600ms
+Node rejoin (small lag):     ~seconds (LR replay)
+Node rejoin (large lag):     ~minutes (snapshot transfer + LR replay)
+Shard split/merge:           ~minutes (keyspace transfer under Raft)
+Full DC recovery:            ~minutes (bulk anti-entropy sync)
+```
+
+---
+
+### 9. Operational observability
+
+FT [=FT] is only as good as your ability to detect degradation:
+
+```
+Per-shard metrics:
+  raft_leader_id               → detect unexpected LE churn
+  raft_term                    → detect SB (term divergence)
+  replication_lag_p50/p99      → RL health
+  commit_latency_p99           → SC path health
+  quorum_availability          → % time quorum was available
+
+Cluster-wide:
+  partition_detected_count     → NP frequency
+  cr_conflict_rate             → AP conflict frequency (↑ = data model issue)
+  anti_entropy_sync_bytes      → RL accumulation proxy
+```
+
+---
+
+∑: Kvault achieves FT by: (1) Raft consensus per shard for SC [=SC] path, preventing SB and guaranteeing committed durability; (2) tunable EC [=EC] path with MVCC, HLC timestamps, and Merkle anti-entropy for AP workloads; (3) RL mitigated via bounded-staleness enforcement, read-repair, and backpressure; (4) cross-shard DT via saga (not 2PC) to avoid blocking; (5) CH for stateless routing and incremental rebalancing.
+
+∇lex 19 [KVS=key-value store, RL=replication lag, WAL=write-ahead log, CH=consistent hashing, MVCC=multi-version concurrency control, HLC=hybrid logical clock, GP=gossip protocol]

@@ -1,0 +1,73 @@
+{
+  "claims": [
+    {
+      "claim": "The CAP theorem states that a distributed data store can guarantee at most two of Consistency, Availability, and Partition Tolerance simultaneously.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CAP consistency means every read receives the most recent write or an error, which is linearizability.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CAP consistency is distinct from ACID consistency.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Availability means every request to a non-failed node receives a non-error response, but without a recency guarantee.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Partition Tolerance means the system continues operating despite network partitions (lost or delayed messages).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Network partitions are unavoidable, making Partition Tolerance (P) practically non-negotiable in distributed systems.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "CP systems refuse requests to stay consistent during a partition, while AP systems serve potentially stale data to stay available.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Strong consistency requires coordination (e.g., quorum writes), leading to higher latency.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "AP systems use eventual consistency, meaning replicas eventually converge without new writes.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Write conflict resolution strategies for AP systems include Last-Write-Wins, CRDTs, Vector Clocks, and application-level merging.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Consistency can be tuned per-operation using quorum parameters (e.g., W + R > N for strong consistency).",
+      "in_B": "yes"
+    },
+    {
+      "claim": "The PACELC model extends CAP by addressing the Latency vs. Consistency trade-off during normal operations without partitions.",
+      "in_B": "yes"
+    },
+    {
+      "claim": "Domain determines the right system choice: financial systems need CP, while social platforms can use AP.",
+      "in_B": "yes"
+    }
+  ],
+  "critical_omissions_B": [],
+  "factual_errors_A": [],
+  "factual_errors_B": [],
+  "additions_B": [],
+  "scores": {
+    "A": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 10
+    },
+    "B": {
+      "completeness": 10,
+      "correctness": 10,
+      "readability": 10
+    }
+  },
+  "verdict": "equivalent"
+}

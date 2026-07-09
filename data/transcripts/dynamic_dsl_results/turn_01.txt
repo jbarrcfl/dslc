@@ -1,0 +1,63 @@
+## CAP Theorem
+
+The CAP theorem (Brewer's theorem, 2000) states that a distributed system [=DS] can guarantee **at most two** of three properties simultaneously:
+
+| Property | Definition |
+|---|---|
+| **C**onsistency | Every read receives the most recent write (or an error) |
+| **A**vailability | Every request receives a non-error response |
+| **P**artition tolerance | The system continues operating despite network partitions |
+
+### Why only two?
+
+A **network partition** [=NP] — where nodes can't communicate — forces a choice:
+
+- During an NP, a node receiving a write can't propagate it to isolated peers.
+- ∴ you must either:
+  - **Reject the request** → sacrifice A, preserve C
+  - **Accept it anyway** → sacrifice C, preserve A
+
+P is **non-negotiable** in real DS [=DS]: networks fail. ∴ the real choice is **CP vs AP**.
+
+---
+
+### CP Systems (Consistency + Partition tolerance)
+
+- Sacrifice A during partitions: nodes return errors rather than stale data.
+- **Examples**: HBase, Zookeeper, etcd, MongoDB (w/ majority write concern)
+- **Best for**: financial transactions, coordination services, anything where stale reads are dangerous.
+
+### AP Systems (Availability + Partition tolerance)
+
+- Sacrifice C during partitions: nodes serve potentially stale reads.
+- **Examples**: Cassandra, CouchDB, DynamoDB (default), Riak
+- **Best for**: shopping carts, social feeds, DNS — where eventual consistency [=EC] is acceptable.
+
+---
+
+### Important nuances
+
+**1. CAP is binary; reality is a spectrum.**  
+PACELC extends CAP: even *without* partitions, systems trade **latency vs. consistency**. A system might be CP but still tune replication lag for throughput.
+
+**2. EC ≠ "inconsistent."**  
+AP systems with EC converge to the correct state *eventually* — often within milliseconds under normal conditions. Conflict resolution (last-write-wins, CRDTs, vector clocks) determines correctness.
+
+**3. "Consistency" ≠ ACID consistency.**  
+CAP's C is **linearizability** — a stronger, narrower property than ACID's C (which is application-level invariant preservation).
+
+---
+
+### Practical implications for database design
+
+| Scenario | Recommendation | Rationale |
+|---|---|---|
+| Bank ledger | CP (e.g., CockroachDB) | Stale balance reads → financial loss |
+| User sessions | AP (e.g., DynamoDB) | Slightly stale session data is acceptable |
+| Leader election | CP (e.g., etcd) | Two nodes thinking they're leader → split-brain |
+| Product catalog | AP | EC is fine; availability > strict freshness |
+| Inventory (e-commerce) | Tunable (CP preferred) | Overselling is costly; EC might suffice w/ compensating transactions |
+
+**Key takeaway**: CAP forces you to *explicitly* decide what your system sacrifices under failure. The failure to make this decision consciously → systems that behave unpredictably in production when NP [=NP] occurs.
+
+∇lex 4 [DS=distributed system, NP=network partition, EC=eventual consistency]

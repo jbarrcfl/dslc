@@ -1,0 +1,110 @@
+# CAP Theorem
+
+The **CAP theorem** (Brewer's theorem, 2000) states that a distributed data store can guarantee **at most two** of the following three properties simultaneously:
+
+---
+
+## The Three Properties
+
+### C — Consistency
+Every read receives the **most recent write** or an error. All nodes see the same data at the same time. This is **linearizability** — the system behaves as if there's a single, up-to-date copy of the data.
+
+> ⚠️ Note: This is *not* the same "C" as in ACID. ACID consistency is about invariants; CAP consistency is about read-write recency.
+
+### A — Availability
+Every request to a non-failed node receives a **non-error response** — but without a guarantee it's the most recent data. The system stays operational.
+
+### P — Partition Tolerance
+The system continues operating even when **network partitions** occur (messages between nodes are lost or delayed).
+
+---
+
+## Why You Can Only Pick Two
+
+In a real distributed system, **network partitions are unavoidable** — hardware fails, packets drop, routers crash. This makes **P non-negotiable** in practice. The real trade-off becomes:
+
+> **When a partition occurs, do you sacrifice Consistency or Availability?**
+
+This yields two practical system archetypes:
+
+| Trade-off | Behavior During Partition | Examples |
+|-----------|--------------------------|---------|
+| **CP** (Consistent + Partition-tolerant) | Refuses requests (returns error) to stay consistent | HBase, Zookeeper, etcd, MongoDB (w/ strong reads), CockroachDB |
+| **AP** (Available + Partition-tolerant) | Serves potentially stale data to stay available | Cassandra, DynamoDB, CouchDB, Riak |
+| **CA** (Consistent + Available) | Only possible without partitions — impractical for distributed systems | Single-node RDBMS (PostgreSQL, MySQL locally) |
+
+---
+
+## Visual Intuition
+
+```
+       Consistency
+           /\
+          /  \
+         /    \
+        / CP   \ CA
+       /        \
+      /____AP____\
+   Availability  Partition
+                Tolerance
+```
+
+In practice, you're always on the bottom edge (AP or CP).
+
+---
+
+## Implications for Distributed Databases
+
+### 1. **Consistency vs. Latency Trade-off**
+Achieving strong consistency requires **coordination** (e.g., quorum writes, two-phase commit). Coordination means network round-trips → higher latency. AP systems skip this, serving local data immediately.
+
+### 2. **Eventual Consistency**
+AP systems typically use **eventual consistency**: given enough time without new writes, all replicas converge to the same value. This is acceptable for many real-world workloads (shopping carts, social feeds, DNS).
+
+### 3. **Conflict Resolution**
+AP systems must handle **write conflicts** when partitions heal. Strategies include:
+- **Last-Write-Wins (LWW)** — timestamp-based, simple but lossy
+- **CRDTs** (Conflict-free Replicated Data Types) — data structures that merge deterministically (Riak, Redis)
+- **Vector Clocks** — track causality to detect and merge concurrent writes
+- **Application-level merging** — push conflict resolution to the developer (CouchDB)
+
+### 4. **Tunable Consistency**
+Many modern databases (Cassandra, DynamoDB) let you **tune the trade-off per operation** using quorum parameters:
+- `W + R > N` → Strong consistency (where N = replicas, W = write quorum, R = read quorum)
+- `W + R ≤ N` → Eventual consistency (faster, available)
+
+### 5. **CAP Doesn't Cover Everything — Enter PACELC**
+CAP only addresses behavior *during* a partition. The **PACELC model** extends it:
+
+```
+If Partition → choose A or C
+Else (normal operation) → choose Latency or Consistency
+```
+
+This better captures the *everyday* trade-off. For example:
+- **Cassandra**: PA/EL — Available during partition, Low latency normally
+- **CockroachDB**: PC/EC — Consistent during partition, Consistent normally (accepts higher latency)
+
+---
+
+## Practical Decision Guide
+
+```
+Do you need strong consistency? (financial transactions, inventory, auth)
+  ├── YES → Use CP system (etcd, CockroachDB, Spanner)
+  │          Accept: higher latency, potential unavailability during partitions
+  └── NO  → Can you tolerate stale reads? (social media, analytics, caching)
+              ├── YES → Use AP system (Cassandra, DynamoDB)
+              │          Accept: eventual consistency, conflict resolution complexity
+              └── SOMETIMES → Tune per-operation (Cassandra quorum, DynamoDB strong reads)
+```
+
+---
+
+## Key Takeaways
+
+1. **Partition tolerance is mandatory** in any real distributed system — the choice is CP vs AP.
+2. **CAP is binary** — it describes failure-mode behavior, not normal operation.
+3. **Eventual consistency** powers most of the internet's scale (Amazon, Netflix, Facebook) because it enables high availability and low latency.
+4. **Strong consistency** is achievable at scale (Google Spanner uses TrueTime), but at significant infrastructure cost.
+5. The **right choice depends on your domain**: financial systems demand CP; social platforms can thrive on AP.

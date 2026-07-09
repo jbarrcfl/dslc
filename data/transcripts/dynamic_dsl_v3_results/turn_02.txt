@@ -1,0 +1,214 @@
+# Raft Consensus Algorithm
+
+Raft (2013, Ongaro & Ousterhout) goal: **understandability**. Same guarantees as Paxos; decomposes into three subproblems: **leader election [=LE]**, **log replication [=LR]**, **safety**.
+
+---
+
+## Core Model
+
+N servers (typically 3 or 5); each in one of three states:
+
+```
+┌─────────────┐    timeout / no heartbeat    ┌─────────────┐
+│             │ ──────────────────────────► │             │
+│  Follower   │                              │  Candidate  │
+│             │ ◄────────────────────────── │             │
+└─────────────┘    discovers current leader  └─────────────┘
+       ▲                                            │
+       │ discovers higher term                      │ receives majority votes
+       │ or current leader                          ▼
+       │                                     ┌─────────────┐
+       └──────────────────────────────────── │   Leader    │
+                                             └─────────────┘
+```
+
+**Fault tolerance**: tolerates ⌊(N-1)/2⌋ failures.
+- 3 nodes → 1 failure; 5 nodes → 2 failures; 7 nodes → 3 failures
+
+---
+
+## Terms
+
+Time is divided into **terms** — monotonically increasing integers acting as logical clocks.
+
+```
+Term 1          Term 2   Term 3        Term 4
+┌────────────┐  ┌──────┐ ┌──────────┐  ┌────────────
+│  Election  │  │Elect.│ │ Leader   │  │ Election...
+│ + Normal   │  │failed│ │ operates │  │
+│ operation  │  │      │ │          │  │
+└────────────┘  └──────┘ └──────────┘  └────────────
+```
+
+- Each server stores `currentTerm`
+- Seeing a higher term → immediately revert to Follower
+- Stale messages from old terms are rejected
+- Terms are a fencing mechanism preventing **split-brain** from old leaders
+
+---
+
+## Leader Election
+
+### Triggering
+
+Followers expect periodic **heartbeat** (empty `AppendEntries` RPCs). If **election timeout** (~150–300ms, randomized) elapses without a heartbeat, follower assumes leader is dead and starts LE.
+
+### Process
+
+```
+1. Follower increments currentTerm
+2. Transitions to Candidate
+3. Votes for itself
+4. Sends RequestVote RPCs to all other servers
+```
+
+### Voting Rules
+
+Vote granted **only if**:
+1. Candidate's term ≥ voter's `currentTerm`
+2. Voter hasn't already voted this term
+3. Candidate's log is **at least as up-to-date** as voter's log
+
+```
+Candidate: "Vote for me in term 7, last log entry (term=6, index=42)"
+Voter:      "My last entry (term=6, index=41) — OK, you win my vote"
+Voter 2:    "My last entry (term=6, index=44) — Denied, your log is behind"
+```
+
+### Outcome
+
+| Scenario | Result |
+|----------|--------|
+| Candidate wins majority | Becomes leader, sends heartbeats immediately |
+| Another server wins majority | Candidate reverts to follower |
+| Split vote (no majority) | Times out, new election starts |
+
+**Randomized timeouts** prevent repeated split votes — servers wait different random durations, so one typically fires first and wins.
+
+---
+
+## Log Replication
+
+Leader handles **all client requests**:
+
+```
+Client → Leader → [AppendEntries RPC] → Followers
+                                              │
+                        ◄─── Acknowledgment ──┘
+                        (once majority ack'd)
+Leader commits entry, applies to state machine
+Leader → [next heartbeat carries commit index] → Followers commit too
+Client ← Response
+```
+
+### Log Structure
+
+```
+Index:  1    2    3    4    5    6
+       ┌────┬────┬────┬────┬────┬────┐
+Leader │T1  │T1  │T2  │T3  │T3  │T3  │  ← committed up to 6
+       └────┴────┴────┴────┴────┴────┘
+       ┌────┬────┬────┬────┬────┬────┐
+Node B │T1  │T1  │T2  │T3  │T3  │T3  │  ← in sync
+       └────┴────┴────┴────┴────┴────┘
+       ┌────┬────┬────┬────┐
+Node C │T1  │T1  │T2  │T3  │            ← lagging, will be caught up
+       └────┴────┴────┴────┘
+```
+
+- Entry **committed** once majority have written it
+- Committed entries **guaranteed to survive** any future leadership change
+- Leader tracks `nextIndex[]` per follower; retries failed replication
+
+---
+
+## Safety
+
+> **If a log entry is committed in a given term, it will be present in the logs of all future leaders.**
+
+Enforced by the **Election Restriction**: a candidate cannot win unless its log is **at least as up-to-date** as a majority. "More up-to-date":
+1. Higher term on last log entry, OR
+2. Same term, longer log
+
+Since any committed entry is on a majority, and the new leader must get votes from a majority, their intersection guarantees the new leader has every committed entry.
+
+```
+Committed entry at index 5:
+  Servers with entry: {A, B, C}  (majority of 5)
+  Servers that could form a voting majority: any 3 of {A,B,C,D,E}
+
+  Any majority MUST overlap with {A,B,C} by at least 1 node
+  → That overlapping node won't vote for a candidate missing index 5
+  → New leader MUST have index 5  ✓
+```
+
+---
+
+## Fault Tolerance in Practice
+
+### Scenario 1: Follower Failure
+- Leader retries `AppendEntries` indefinitely
+- System continues as long as majority are alive
+- On recovery, leader catches follower up via `nextIndex[]`
+
+### Scenario 2: Leader Failure
+```
+T=0:    Leader crashes mid-replication (some followers got entry, some didn't)
+T=150ms: Followers' election timeouts fire
+T=~200ms: One follower wins election (has most up-to-date log)
+T=~201ms: New leader starts sending heartbeats
+T=~205ms: New leader brings all followers in sync
+```
+- Entry not committed (no majority) → may be **discarded**; safe, client gets no response and retries
+- Entry committed (majority ack'd) → new leader **must** have it and will re-commit it
+
+### Scenario 3: Network Partition
+```
+     ┌──────────────┐    partition    ┌──────────────┐
+     │  Old Leader  │ ╳╳╳╳╳╳╳╳╳╳╳╳╳ │  Node C      │
+     │  Node A      │                 │  Node D      │
+     │  Node B      │                 │  Node E      │
+     └──────────────┘                 └──────────────┘
+         (minority)                      (majority)
+
+Old leader: accepts writes but can't commit (no majority ack)
+New election: C/D/E elect a new leader
+Partition heals: old leader sees higher term → reverts to follower → syncs up
+```
+- Old leader's uncommitted writes are **rolled back**
+- CP trade-off: minority partition becomes unavailable during partition
+
+---
+
+## Raft vs. Paxos
+
+| Aspect | Raft | Paxos |
+|--------|------|-------|
+| **Design goal** | Understandability | Correctness proof |
+| **Leader** | Strong single leader | Multi-Paxos has one; basic Paxos doesn't |
+| **Log gaps** | Not allowed (sequential) | Allowed (out-of-order commits) |
+| **Membership changes** | Joint consensus or single-server changes | Varies by implementation |
+| **Implementations** | etcd, CockroachDB, TiKV, Consul | Chubby, Zookeeper (ZAB variant) |
+
+---
+
+## Where Raft Is Used
+
+| System | Role |
+|--------|------|
+| **etcd** | Kubernetes control plane coordination |
+| **CockroachDB** | Per-range consensus for distributed SQL |
+| **TiKV / TiDB** | Multi-Raft for distributed key-value |
+| **Consul** | Service discovery and config |
+| **InfluxDB** | Meta-node coordination |
+
+---
+
+## Key Takeaways
+
+1. **LE** — one server always authoritative, simplifying the protocol dramatically.
+2. **Randomized timeouts** elegantly solve split-vote without complex coordination.
+3. **Election restriction** (log up-to-date check) makes safety provable — committed data never lost.
+4. **Majority quorums** provide fault tolerance — N servers tolerate ⌊N/2⌋ failures.
+5. Raft is **strongly consistent (CP)** — minority partition is unavailable rather than serving stale data.
+6. **Terms** act as a distributed fencing token, preventing stale leaders from causing split-brain.

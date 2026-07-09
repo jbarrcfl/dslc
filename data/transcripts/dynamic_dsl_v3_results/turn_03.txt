@@ -1,0 +1,306 @@
+# Strong Consistency vs. Eventual Consistency: Key Tradeoffs
+
+```
+Strong Consistency [=SC]              Eventual Consistency [=EC]
+────────────────────                  ────────────────────────
+"Everyone agrees right now"           "Everyone will agree... eventually"
+
+Bank transfer:                        Shopping cart:
+  Debit A, Credit B must              Add item on phone + add item
+  be atomic and visible               on laptop → merge both
+  to ALL nodes instantly              additions when reconnected
+```
+
+## The Core Tension
+
+SC requires **coordination** — nodes talk before confirming a write. Coordination is:
+- **Slow** (network round-trips)
+- **Fragile** (fails if participants unavailable)
+- **Expensive** (locks, 2PC, Paxos/Raft rounds)
+
+EC trades coordination for **autonomy** — nodes accept writes independently, reconcile later. Gain: speed and availability. Cost: must handle disagreement.
+
+---
+
+## SC: Distributed Transactions
+
+### How It Works
+
+Dominant protocol: **Two-Phase Commit [=2PC]**, often layered with Paxos/Raft for fault tolerance:
+
+```
+Phase 1 — Prepare:
+  Coordinator → "Can you commit this?"
+  Participant A: acquires locks, writes to WAL → "Yes"
+  Participant B: acquires locks, writes to WAL → "Yes"
+
+Phase 2 — Commit:
+  Coordinator → "All said yes → Commit!"
+  Participant A: commits, releases locks
+  Participant B: commits, releases locks
+  Coordinator → Client: "Done"
+```
+
+Modern systems (Google Spanner, CockroachDB) layer Paxos on each participant for fault tolerance.
+
+### Guarantees
+
+| Property | Meaning |
+|----------|---------|
+| **Atomicity** | All-or-nothing — partial failure rolls back everything |
+| **Isolation** | Concurrent transactions don't see each other's intermediate state |
+| **Linearizability** | Reads always return latest committed value |
+| **No conflicts** | Impossible by construction — serialization prevents them |
+
+### Costs
+
+**1. Latency ∝ slowest participant**
+```
+Node A: 5ms, Node B: 8ms, Node C: 47ms ← network hiccup
+Total: ~47ms + coordinator overhead
+vs. single-node: ~1ms
+```
+
+**2. Lock contention under high concurrency**
+```
+T1: UPDATE accounts SET balance -= 100 WHERE id = 42  ← holds lock
+T2: UPDATE accounts SET balance += 50  WHERE id = 42  ← blocked
+T3: UPDATE accounts SET balance -= 25  WHERE id = 42  ← blocked
+→ throughput collapses on hot rows
+```
+
+**3. Availability sacrifice during partitions**
+```
+Participant B goes offline mid-transaction:
+  Coordinator blocked — cannot commit or abort without B
+  All locks held → queued transactions also stall
+  → system partially unavailable
+```
+
+**4. 2PC coordinator is single point of failure**
+Without a replicated coordinator (expensive), coordinator crash leaves participants in "prepared" limbo indefinitely.
+
+**5. Cross-shard transactions don't scale linearly**
+```
+Single-shard:   O(1) network hops
+2-shard:        O(2) hops + coordinator round-trip
+N-shard:        O(N) hops — latency grows with footprint
+```
+
+---
+
+## EC: Conflict Resolution
+
+### How It Works
+
+Each node accepts writes **independently**; replication is async. On sync, a **merge function** reconciles divergent states.
+
+```
+t=0:  Replica A: {x:10}    Replica B: {x:10}
+t=1:  Client1→ x=20        Client2→ x=30
+      Replica A: {x:20}    Replica B: {x:30}
+                   ↑ partition ↑
+t=5:  Partition heals → conflict detected → resolution needed
+```
+
+### Conflict Resolution Strategies
+
+#### 1. Last-Write-Wins (LWW)
+```
+A wrote x=20 at t=1.001s
+B wrote x=30 at t=1.003s  ← wins
+Result: x=30  (x=20 silently discarded)
+```
+- ✅ Simple, no developer involvement
+- ❌ Data loss — one write vanishes
+- ❌ Clock skew can invert ordering
+- Used by: Cassandra (default), Redis (some ops)
+
+#### 2. Multi-Version Concurrency / Read-Your-Writes
+```
+Track which version each client has seen.
+If Client1 read version 5 before writing and server
+is at version 7 → detect conflict → surface to app.
+```
+
+#### 3. Vector Clocks / Version Vectors
+```
+A: {x:20, vc:[A:1, B:0]}
+B: {x:30, vc:[A:0, B:1]}
+Neither dominates → concurrent → CONFLICT
+Merged: {x:???, vc:[A:1, B:1]}  ← must resolve x
+```
+- ✅ Detects true causality — no false conflicts
+- ❌ Vectors grow with node count
+- Used by: Riak, DynamoDB (internally), Voldemort
+
+#### 4. CRDTs (Conflict-free Replicated Data Types [=CRDT])
+Mathematically guaranteed merge — data structure designed to avoid conflicts:
+
+```
+G-Counter (grow-only):
+  Node A: [5, 0, 0]   Node B: [0, 3, 0]
+  Merge:  [5, 3, 0]   ← max() per slot, always correct
+
+OR-Set (observed-remove set):
+  Add("apple", uid=abc) on A
+  Remove("apple") on B  ← removes known IDs at time of remove
+  Merge: "apple" exists (B's remove only targets uid=abc)
+```
+
+| CRDT Type | Operation | Use Case |
+|-----------|-----------|----------|
+| G-Counter | Increment only | Page views, likes |
+| PN-Counter | Increment + Decrement | Inventory (approx) |
+| LWW-Register | Last-write-wins value | User profile fields |
+| OR-Set | Add/Remove elements | Shopping cart |
+| RGA | Ordered sequence edits | Collaborative text (Google Docs) |
+
+- ✅ **Zero conflicts by design** — merge always correct
+- ✅ No coordination needed
+- ❌ Only works for commutative/associative operations
+- ❌ Complex to design; not all data models fit
+- Used by: Redis (some types), Riak, Automerge, Yjs
+
+#### 5. Operational Transformation (OT)
+```
+Concurrent edits to "Hello":
+  A inserts " World" at pos 5 → "Hello World"
+  B deletes "H" at pos 0     → "ello"
+
+OT adjusts B given A already ran:
+  B's delete shifts to pos 0 in "Hello World" → "ello World"
+```
+- ✅ Correct ordering of sequential ops
+- ❌ Notoriously hard to implement correctly at scale
+- Used by: Google Docs (legacy), collaborative editors
+
+---
+
+## Head-to-Head Tradeoff Matrix
+
+| Dimension | SC | EC |
+|-----------|----|----|
+| **Latency** | High (coordination round-trips) | Low (local writes, async replication) |
+| **Throughput** | Lower (lock contention, bottlenecks) | Higher (no coordination bottleneck) |
+| **Availability** | Lower (unavailable during partitions) | Higher (accepts writes during partitions) |
+| **Data correctness** | Always correct | Requires conflict resolution |
+| **Developer complexity** | Lower (DB handles it) | Higher (must design for conflicts) |
+| **Cross-region** | Very expensive (300ms+ round-trips) | Natural fit (async replication) |
+| **Rollback** | Easy (abort transaction) | Hard (compensating transactions) |
+| **Read anomalies** | None (linearizable) | Possible stale reads |
+| **Write anomalies** | None | Possible lost updates, write skew |
+| **Scalability** | Limited by coordination overhead | Near-linear horizontal scale |
+
+---
+
+## Hidden Costs
+
+### SC Hidden Costs
+
+**Phantom latency amplification across regions:**
+```
+US-East ←── 70ms ──→ EU-West
+                      ↕ 80ms
+                 US-West
+
+3-region 2PC:
+  Phase 1: 70ms (US-East → EU-West) + 80ms (EU-West → US-West)
+  Phase 2: another round
+  Total: ~300ms minimum — before any application logic
+```
+
+**Deadlocks** under pessimistic locking require detection and abort cycles.
+
+**Long-lived transactions** hold locks, blocking unrelated work on the same rows.
+
+### EC Hidden Costs
+
+**Compensating transactions** — can't rollback a replicated committed write; must issue a new write to undo it, which itself replicates eventually:
+```
+Overbooking a flight seat (race condition):
+  Seat A booked by User1 on Node A
+  Seat A booked by User2 on Node B (concurrent)
+  → Detect after the fact, compensate one user (upgrade/refund)
+  → Significant business logic complexity
+```
+
+**Application-level conflict logic** leaks into business code, violating separation of concerns.
+
+**Testing is harder** — must simulate network partitions, replication lag, and merge scenarios.
+
+---
+
+## When to Use Which
+
+### Choose SC When:
+- **Money moves** — banking, payments, ledgers (debits/credits must be atomic)
+- **Inventory** — exact stock counts matter (can't oversell)
+- **Identity/Auth** — user creation, permissions must be immediately consistent
+- **Coordination** — leader election, distributed locks, configuration
+- **Inherently sequential domains** — order processing pipelines
+
+```
+Systems: Google Spanner, CockroachDB, FaunaDB, PostgreSQL + Citus,
+         etcd (coordination), YugabyteDB
+```
+
+### Choose EC When:
+- **Social/collaborative features** — posts, likes, comments (stale by seconds fine)
+- **Shopping carts** — add/remove operations are mergeable
+- **Analytics & counters** — approximate counts acceptable
+- **Content delivery** — DNS, CDN caches, product catalog reads
+- **Multi-region low-latency** — users expect fast local writes
+- **High write volume** — millions of writes/sec can't tolerate coordination
+
+```
+Systems: Cassandra, DynamoDB, CouchDB, Riak, Redis (with care),
+         MongoDB (with eventual reads), Fauna (tunable)
+```
+
+### Middle Ground: Tunable Consistency
+
+```
+Cassandra quorum tuning:
+  QUORUM write + QUORUM read  → SC  (slow, safe)
+  ONE    write + ONE    read  → EC  (fast, may be stale)
+  LOCAL_QUORUM               → SC within region (compromise)
+
+DynamoDB:
+  Strongly consistent reads   → always latest (2× cost)
+  Eventually consistent reads → may be stale (cheaper, default)
+```
+
+---
+
+## Practical Pattern: Saga
+
+For distributed transactions that can't afford 2PC, the **Saga pattern** provides EC with compensating rollbacks:
+
+```
+Order Saga:
+  Step 1: Reserve inventory  → Compensate: Release inventory
+  Step 2: Charge payment     → Compensate: Refund payment
+  Step 3: Schedule shipment  → Compensate: Cancel shipment
+  Step 4: Send confirmation  → (no compensation needed)
+
+If Step 3 fails:
+  Execute Step 2's compensate (refund)
+  Execute Step 1's compensate (release inventory)
+  → EC via explicit undo logic
+```
+
+- ✅ No distributed locks, high availability
+- ❌ Business logic for every compensating action
+- ❌ Visible intermediate states (e.g., payment charged before shipment confirmed)
+
+---
+
+## Key Takeaways
+
+1. **Coordination is the bottleneck** — SC trades latency and availability for correctness.
+2. **EC shifts complexity to the application** — DB does less; you handle conflicts explicitly.
+3. **CRDTs are the gold standard** for EC when your data model fits — eliminate conflicts mathematically.
+4. **Most systems need both** — SC for financial/inventory, EC for social/analytics.
+5. **Tunable consistency** is increasingly the practical answer — choose per operation based on data semantics.
+6. **Saga** is the practical alternative to 2PC for long-running distributed transactions where availability > isolation.
