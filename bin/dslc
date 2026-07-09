@@ -11,14 +11,29 @@
 set -euo pipefail
 
 TIER="auto"
-READER="${DSLC_READER:-human}"
-MODEL="${DSLC_MODEL:-Claude Sonnet 4.6 (Thinking)}"
+READER="human"
+MODEL="Claude Sonnet 4.6 (Thinking)"
 MIN_REDUCTION=""
 LEXICON_FILE=""
 EMIT_LEXICON=""
-STATS=0
+STATS=1
 FORCE=0
 INPUT=""
+
+# Config file: ~/.config/dslc/config (KEY=VALUE). Recognized: TIER, READER,
+# MODEL, MIN_REDUCTION, LEXICON_FILE, EMIT_LEXICON, STATS. Env (DSLC_READER,
+# DSLC_MODEL) overrides config; flags override everything.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dslc/config"
+if [[ -r "$CONFIG" ]]; then
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z_]+$ ]] || continue
+    case "$k" in
+      TIER|READER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
+    esac
+  done < "$CONFIG"
+fi
+READER="${DSLC_READER:-$READER}"
+MODEL="${DSLC_MODEL:-$MODEL}"
 
 usage() {
   cat >&2 <<'EOF'
