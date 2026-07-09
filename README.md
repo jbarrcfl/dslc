@@ -2,6 +2,35 @@
 
 Prompting an LLM to "compress" its output works, but naively — it silently drops content along with the filler. This repo measures the length↔quality tradeoff directly (not by assumption), proves the abbreviation-amortization math in Lean 4, and ships a compressor (`dslc`) whose default tier is judged content-lossless.
 
+## Quick start
+
+```bash
+git clone https://github.com/jbarrcfl/dslc && cd dslc
+ln -s "$PWD/bin/dslc" ~/.local/bin/dslc     # or anywhere on your PATH
+mkdir -p ~/.config/dslc && printf 'READER=human
+STATS=1
+' > ~/.config/dslc/config
+```
+
+Then — no parameters needed:
+
+```bash
+dslc report.md                 # human-read output: lossless tier (judged recall 1.000)
+dslc --reader llm handoff.md   # LLM-destined output: aggressive tier (~49%, task-parity)
+cat notes.txt | dslc           # stdin works too
+```
+
+Defaults live in `~/.config/dslc/config` (KEY=VALUE: `TIER`, `READER`, `MODEL`,
+`MIN_REDUCTION`, `STATS`, `LEXICON_FILE`, `EMIT_LEXICON`). Precedence:
+flags > `DSLC_READER`/`DSLC_MODEL` env > config > built-ins. A stats line
+(`dslc: tier=neutral reader=human 9463→9234 chars (−2%)`) prints to stderr on
+every run. The only decision you ever make is who reads the output; everything
+else is preconfigured.
+
+**Prerequisite:** `dslc` shells out to a local `agy` CLI for model calls — adapt
+the single `run_pass()` function in `bin/dslc` to your model CLI/API first (one
+function, one call site).
+
 ## The measured curve
 
 Same 5 prompts, same natural-language control, same dual-judge protocol, three compression mandates:
@@ -31,7 +60,7 @@ usage: dslc [options] [FILE]           (reads stdin if no FILE)
   --min-reduction N                bump neutral→aggressive if reduction < N% (llm reader only)
   --lexicon FILE                   pre-declared abbreviations to use without declaration
   --emit-lexicon FILE              append abbreviations coined in this run
-  --stats                          print token stats to stderr
+  --stats                          print token stats to stderr (default: on via config)
   --force                          allow aggressive tier for human readers (unvalidated)
 ```
 
@@ -39,8 +68,6 @@ usage: dslc [options] [FILE]           (reads stdin if no FILE)
 - **`aggressive` tier (gated to `--reader llm`):** v2-grade content-thinning, measured 48.6% token reduction on a 5-document corpus. Validated with a downstream-task battery — 40 factual questions generated from the source documents, answered by a consumer model from compressed-only vs. full context, graded against reference answers by a separate judge model — scoring **40/40 in both conditions** (parity; pre-registered criterion of ≤5pp accuracy drop passed). Caveat: 100% in both arms is a ceiling effect — it confirms parity but can't rule out a small deficit a harder battery would catch. The human-reader gate is unchanged: aggressive tier still refuses for human readers unless `--force`, since human-facing claim recall (~0.80) remains below the bar for unattended use.
 - **`--min-reduction N`:** adaptive escalation — if the neutral pass undershoots N% and the reader is an LLM, automatically re-runs at aggressive tier.
 - **`--lexicon` / `--emit-lexicon`:** persist coined abbreviations across calls so a session-level lexicon doesn't reset every invocation.
-
-**Note:** `dslc` shells out to a local `agy` CLI for model calls (see `run_pass()` in `bin/dslc`). To use this tool you'll need to adapt that one function to your own model CLI or API — it's a single function with a single call site.
 
 ## Lean proofs
 
