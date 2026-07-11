@@ -1,70 +1,91 @@
 #!/usr/bin/env bash
-# dslc — DSL response compressor.
-# Research basis: research/FINDINGS.md in this repo.
-#   neutral    = v3 two-pass wording-only. Judged: recall 1.000, 10/10 equivalent (~13% reduction).
-#   aggressive = v2-grade content-thinning (48.6% measured, downstream-task parity 40/40
-#                vs full context — ceiling effect, harder battery pending). Validated for
-#                LLM-reader contexts only; refuses for human readers unless --force
-#                (human claim recall ~0.80, below the bar for unattended human use).
-# Escalation: --reader llm selects aggressive; --min-reduction N bumps a neutral pass
-# to aggressive (LLM readers only) when the neutral pass lands under N%.
+# dslc — DSL response compressor. Research basis: research/FINDINGS.md.
+#   level 1 (neutral)    = two-pass wording-only. Judged recall 1.000, 10/10 equivalent (~13%).
+#   level 2 (aggressive) = content-thinning (measured 48.6%). VALIDATED for LLM readers
+#                          (downstream-task battery 40/40 parity; ceiling caveat).
+#                          Human-facing claim recall ~0.80 → refuses --reader human w/o --force.
 set -euo pipefail
 
 TIER="auto"
 READER="human"
+READER_SOURCE="default"
 MODEL="Claude Sonnet 4.6 (Thinking)"
 MIN_REDUCTION=""
 LEXICON_FILE=""
 EMIT_LEXICON=""
 STATS=1
+JSON=0
 FORCE=0
+IN_PLACE=0
+PRINT_CONFIG=0
 INPUT=""
-
 LEVEL=""
+LEVEL_EXPLICIT=0
 READER_EXPLICIT=0
+TIER_EXPLICIT=0
 
-# Config file: ~/.config/dslc/config (KEY=VALUE). Recognized: LEVEL, TIER, READER,
-# MODEL, MIN_REDUCTION, LEXICON_FILE, EMIT_LEXICON, STATS. Env (DSLC_READER,
-# DSLC_MODEL) overrides config; flags override everything.
-CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dslc/config"
-if [[ -r "$CONFIG" ]]; then
-  while IFS='=' read -r k v; do
-    [[ "$k" =~ ^[A-Z_]+$ ]] || continue
-    case "$k" in
-      LEVEL|TIER|READER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
-    esac
-  done < "$CONFIG"
-fi
-READER="${DSLC_READER:-$READER}"
-MODEL="${DSLC_MODEL:-$MODEL}"
+# Max prompt bytes passed as one argv element (ARG_MAX on macOS is 1 MiB shared
+# with env; leave headroom for the protocol preamble and environment).
+MAX_ARG_BYTES=900000
 
 usage() {
   cat >&2 <<'EOF'
 usage: dslc [options] [FILE]           (reads stdin if no FILE)
   --level 1|2                      1 = lossless (default, always on), 2 = LLM-destined
                                    (--level 2 implies --reader llm unless reader given)
-  --tier neutral|aggressive|auto   compression tier (default auto: reader-based)
-  --reader human|llm               who consumes the output (default $DSLC_READER or human)
+  -i, --in-place                   rewrite FILE in place (refuses on empty output)
+  --reader human|llm               who consumes the output (default: config or human)
   --model "NAME"                   agy model (default Sonnet 4.6 Thinking)
-  --min-reduction N                bump neutral→aggressive if reduction < N% (llm reader only)
-  --lexicon FILE                   pre-declared abbreviations to use without declaration
-  --emit-lexicon FILE              append abbreviations coined in this run
-  --stats                          print token stats to stderr
-  --force                          allow aggressive tier for human readers (unvalidated)
+  --min-reduction N                integer %; bump level 1→2 if under N (llm reader only)
+  --lexicon FILE                   pre-declared abbreviations (error if unreadable)
+  --emit-lexicon FILE              append abbreviations coined in this run (deduped)
+  --json                           stats as JSON on stderr instead of text
+  --stats / --no-stats             stats line on stderr (default: on)
+  --print-config                   show resolved config and exit (no model call)
+  --force                          allow level 2 for human readers (recall ~0.80)
+  --tier neutral|aggressive|auto   advanced — --level sets this; prefer --level
+
+stats note: live counts are characters (proxy), not the validated token metric.
+exit codes: 0 ok · 1 usage/io/model error · 2 gate refusal (level 2 for a human
+reader — use --reader llm, or --force only on explicit user request)
 EOF
   exit 1
 }
 
+# Config: ~/.config/dslc/config (KEY=VALUE). Values may be quoted; CRLF and
+# surrounding whitespace are stripped. Env (DSLC_READER, DSLC_MODEL) overrides
+# config; flags override everything.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dslc/config"
+if [[ -r "$CONFIG" ]]; then
+  while IFS='=' read -r k v; do
+    k="${k//$'\r'/}"; k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+    [[ "$k" =~ ^[A-Z_]+$ ]] || continue
+    v="${v//$'\r'/}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+    if [[ "$v" == \"*\" && "$v" == *\" ]]; then v="${v#\"}"; v="${v%\"}"; fi
+    if [[ "$v" == \'*\' && "$v" == *\' ]]; then v="${v#\'}"; v="${v%\'}"; fi
+    case "$k" in
+      LEVEL|TIER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
+      READER) READER="$v"; READER_SOURCE="config";;
+    esac
+  done < "$CONFIG"
+fi
+if [[ -n "${DSLC_READER:-}" ]]; then READER="$DSLC_READER"; READER_SOURCE="env"; fi
+MODEL="${DSLC_MODEL:-$MODEL}"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --level) LEVEL="$2"; shift 2;;
-    --tier) TIER="$2"; shift 2;;
-    --reader) READER="$2"; READER_EXPLICIT=1; shift 2;;
+    --level) LEVEL="$2"; LEVEL_EXPLICIT=1; shift 2;;
+    --tier) TIER="$2"; TIER_EXPLICIT=1; shift 2;;
+    --reader) READER="$2"; READER_EXPLICIT=1; READER_SOURCE="flag"; shift 2;;
     --model) MODEL="$2"; shift 2;;
     --min-reduction) MIN_REDUCTION="$2"; shift 2;;
     --lexicon) LEXICON_FILE="$2"; shift 2;;
     --emit-lexicon) EMIT_LEXICON="$2"; shift 2;;
+    -i|--in-place) IN_PLACE=1; shift;;
+    --json) JSON=1; shift;;
     --stats) STATS=1; shift;;
+    --no-stats) STATS=0; shift;;
+    --print-config) PRINT_CONFIG=1; shift;;
     --force) FORCE=1; shift;;
     -h|--help) usage;;
     -*) echo "dslc: unknown flag $1" >&2; usage;;
@@ -72,35 +93,53 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ $LEVEL_EXPLICIT -eq 1 && $TIER_EXPLICIT -eq 1 ]]; then
+  echo "dslc: --level and --tier conflict — pass one, not both" >&2; exit 1
+fi
+# Explicit --tier overrides a config-file LEVEL (flags beat config).
+[[ $TIER_EXPLICIT -eq 1 && $LEVEL_EXPLICIT -eq 0 ]] && LEVEL=""
+if [[ -n "$MIN_REDUCTION" && ! "$MIN_REDUCTION" =~ ^[0-9]+$ ]]; then
+  echo "dslc: --min-reduction must be a non-negative integer (got '$MIN_REDUCTION')" >&2; exit 1
+fi
+
+# Level interface (primary): 1 = lossless (neutral), 2 = LLM-destined (aggressive).
+case "$LEVEL" in
+  "" ) ;;
+  1 ) TIER="neutral";;
+  2 ) TIER="aggressive"; [[ $READER_EXPLICIT -eq 1 ]] || { READER="llm"; READER_SOURCE="level2-implied"; };;
+  * ) echo "dslc: --level must be 1 or 2" >&2; exit 1;;
+esac
+
+if [[ $PRINT_CONFIG -eq 1 ]]; then
+  echo "config file: $CONFIG $([[ -r "$CONFIG" ]] && echo '(loaded)' || echo '(absent)')"
+  echo "level=${LEVEL:-'(unset → tier auto)'} tier=$TIER reader=$READER (from $READER_SOURCE)"
+  echo "model=$MODEL min_reduction=${MIN_REDUCTION:-none} stats=$STATS json=$JSON"
+  echo "lexicon=${LEXICON_FILE:-none} emit_lexicon=${EMIT_LEXICON:-none}"
+  exit 0
+fi
+
 if [[ -n "$INPUT" ]]; then
   [[ -r "$INPUT" ]] || { echo "dslc: cannot read $INPUT" >&2; exit 1; }
   TEXT="$(cat "$INPUT")"
 else
+  [[ $IN_PLACE -eq 1 ]] && { echo "dslc: --in-place requires FILE" >&2; exit 1; }
   TEXT="$(cat)"
 fi
 [[ -n "$TEXT" ]] || { echo "dslc: empty input" >&2; exit 1; }
-
-# Level interface (primary): 1 = lossless (neutral), 2 = LLM-destined (aggressive).
-# --level 2 implies an LLM reader unless --reader was given explicitly.
-case "$LEVEL" in
-  "" ) ;;
-  1 ) TIER="neutral";;
-  2 ) TIER="aggressive"; [[ $READER_EXPLICIT -eq 1 ]] || READER="llm";;
-  * ) echo "dslc: --level must be 1 or 2" >&2; exit 1;;
-esac
 
 if [[ "$TIER" == "auto" ]]; then
   if [[ "$READER" == "llm" ]]; then TIER="aggressive"; else TIER="neutral"; fi
 fi
 
 if [[ "$TIER" == "aggressive" && "$READER" == "human" && $FORCE -ne 1 ]]; then
-  echo "dslc: aggressive tier is unvalidated for human readers (recall ~0.80, validation in progress)." >&2
-  echo "dslc: use --reader llm, or --force to override." >&2
+  echo "dslc: level 2 is for LLM-destined text (validated 40/40 task parity)." >&2
+  echo "dslc: for human readers claim recall is ~0.80 — use --reader llm, or --force to override." >&2
   exit 2
 fi
 
 LEX_SEED=""
-if [[ -n "$LEXICON_FILE" && -r "$LEXICON_FILE" ]]; then
+if [[ -n "$LEXICON_FILE" ]]; then
+  [[ -r "$LEXICON_FILE" ]] || { echo "dslc: cannot read lexicon file $LEXICON_FILE" >&2; exit 1; }
   LEX_SEED="PRE-DECLARED ABBREVIATIONS (use directly, no declaration needed):
 $(cat "$LEXICON_FILE")
 
@@ -108,13 +147,12 @@ $(cat "$LEXICON_FILE")
 fi
 
 # Coin thresholds from dynamic_lexicon_savings.lean: coin iff (k-2)(l-a) > a+d.
-# In practice: 3+ word terms need >=4 uses; 2-word terms need >=8 uses; never
-# coin when the abbreviation is not strictly shorter.
-COIN_RULE='When a multi-word term recurs, coin an abbreviation — write `full term [=AB]`
-once, then AB — but only when it pays: terms of 3+ words need >=4 occurrences,
-2-word terms need >=8, and never coin if the abbreviation is not strictly
-shorter than the term. Symbols >= <= -> allowed; do not use the symbols
-for therefore/because/iff/forall/exists — write the words.'
+COIN_RULE='When a multi-word term recurs, coin an abbreviation — write the full term
+followed by [=AB] once (plain text, no bold or backticks around it), then AB —
+but only when it pays: terms of 3+ words need >=4 occurrences, 2-word terms
+need >=8, and never coin if the abbreviation is not strictly shorter than the
+term. Symbols >= <= -> allowed; do not use the symbols for
+therefore/because/iff/forall/exists — write the words.'
 
 NEUTRAL_PROTOCOL="Rewrite the following text to minimize tokens with ZERO content loss.
 
@@ -146,42 +184,83 @@ Rules:
 ${LEX_SEED}ORIGINAL TEXT:
 "
 
-run_pass() {  # $1 = protocol, stdin-safe via var
-  local protocol="$1"
-  agy --model "$MODEL" --print-timeout 8m --print "${protocol}${TEXT}" 2>/dev/null
+run_pass() {  # $1 = protocol; uses $TEXT; sets $OUT or exits with a message
+  local protocol="$1" full errfile rc
+  full="${protocol}${TEXT}"
+  if (( ${#full} > MAX_ARG_BYTES )); then
+    echo "dslc: input too large (${#full} bytes > ${MAX_ARG_BYTES}) for a single model call — split the file" >&2
+    exit 1
+  fi
+  errfile="$(mktemp "${TMPDIR:-/tmp}/dslc.err.XXXXXX")"
+  set +e
+  OUT="$(agy --model "$MODEL" --print-timeout 8m --print "$full" 2>"$errfile")"
+  rc=$?
+  set -e
+  if (( rc != 0 )); then
+    echo "dslc: model call failed (exit $rc): $(tail -c 400 "$errfile")" >&2
+    rm -f "$errfile"; exit 1
+  fi
+  rm -f "$errfile"
+  if [[ -z "$OUT" ]]; then
+    echo "dslc: model returned empty output — aborting, no changes made" >&2
+    exit 1
+  fi
 }
 
 count() { printf '%s' "$1" | wc -c | tr -d ' '; }
 
 orig_c=$(count "$TEXT")
+ESCALATED=0
 
 if [[ "$TIER" == "neutral" ]]; then
-  OUT="$(run_pass "$NEUTRAL_PROTOCOL")"
+  run_pass "$NEUTRAL_PROTOCOL"
   out_c=$(count "$OUT")
   red=$(( (orig_c - out_c) * 100 / orig_c ))
-  # Escalation: bump up when detected — neutral underperformed and reader is an LLM
   if [[ -n "$MIN_REDUCTION" && $red -lt $MIN_REDUCTION && "$READER" == "llm" ]]; then
-    echo "dslc: neutral pass ${red}% < ${MIN_REDUCTION}% — escalating to aggressive (llm reader)" >&2
+    echo "dslc: level 1 pass ${red}% < ${MIN_REDUCTION}% — escalating to level 2 (llm reader)" >&2
     TEXT="$OUT"
-    OUT="$(run_pass "$AGGRESSIVE_PROTOCOL")"
+    run_pass "$AGGRESSIVE_PROTOCOL"
     out_c=$(count "$OUT")
     red=$(( (orig_c - out_c) * 100 / orig_c ))
-    TIER="neutral→aggressive"
+    ESCALATED=1
   fi
 else
-  OUT="$(run_pass "$AGGRESSIVE_PROTOCOL")"
+  run_pass "$AGGRESSIVE_PROTOCOL"
   out_c=$(count "$OUT")
   red=$(( (orig_c - out_c) * 100 / orig_c ))
 fi
 
 if [[ -n "$EMIT_LEXICON" ]]; then
-  # harvest `full term [=AB]` declarations coined in this run
-  printf '%s\n' "$OUT" | grep -oE '[A-Za-z][A-Za-z -]+ \[=[A-Za-z0-9]+\]' \
-    | sed -E 's/^(.*) \[=(.*)\]$/\2=\1/' >> "$EMIT_LEXICON" || true
+  # Harvest `full term [=AB]` declarations: strip markdown emphasis first,
+  # allow digits and punctuation inside terms, dedupe against existing entries.
+  harvested="$(printf '%s\n' "$OUT" \
+    | sed -E 's/\*\*|__|`//g' \
+    | grep -oE "[[:alnum:]][[:alnum:] ./+'-]* \[=[[:alnum:]]+\]" \
+    | sed -E 's/^(.*) \[=(.*)\]$/\2=\1/' || true)"
+  if [[ -n "$harvested" ]]; then
+    { [[ -r "$EMIT_LEXICON" ]] && cat "$EMIT_LEXICON"; printf '%s\n' "$harvested"; } \
+      | awk -F= '!seen[$1]++' > "${EMIT_LEXICON}.tmp" && mv "${EMIT_LEXICON}.tmp" "$EMIT_LEXICON"
+  fi
 fi
 
-printf '%s\n' "$OUT"
+if [[ $IN_PLACE -eq 1 ]]; then
+  tmp="$(mktemp "${INPUT}.dslc.XXXXXX")"
+  printf '%s\n' "$OUT" > "$tmp" && mv "$tmp" "$INPUT"
+else
+  printf '%s\n' "$OUT"
+fi
 
-if [[ $STATS -eq 1 ]]; then
-  echo "dslc: tier=${TIER} reader=${READER} ${orig_c}→${out_c} chars (−${red}%)" >&2
+if [[ "$STATS" == "1" ]]; then
+  tier_label="$TIER"; [[ $ESCALATED -eq 1 ]] && tier_label="neutral→aggressive"
+  reader_label="$READER"
+  [[ "$TIER" == "aggressive" && "$READER_SOURCE" == "config" ]] && reader_label="llm(from config!)"
+  [[ "$READER_SOURCE" == "env" ]] && reader_label="${READER}(from env)"
+  if [[ $JSON -eq 1 ]]; then
+    printf 'dslc: {"tier":"%s","reader":"%s","reader_source":"%s","orig_chars":%d,"out_chars":%d,"reduction_pct":%d,"escalated":%s,"in_place":%s}\n' \
+      "$tier_label" "$READER" "$READER_SOURCE" "$orig_c" "$out_c" "$red" \
+      "$([[ $ESCALATED -eq 1 ]] && echo true || echo false)" \
+      "$([[ $IN_PLACE -eq 1 ]] && echo true || echo false)" >&2
+  else
+    echo "dslc: tier=${tier_label} reader=${reader_label} ${orig_c}→${out_c} chars (${red}% saved)" >&2
+  fi
 fi

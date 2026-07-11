@@ -54,20 +54,31 @@ Judged by two cross-family models that did not generate the text (Claude Opus 4.
 
 ```
 usage: dslc [options] [FILE]           (reads stdin if no FILE)
-  --tier neutral|aggressive|auto   compression tier (default auto: reader-based)
-  --reader human|llm               who consumes the output (default $DSLC_READER or human)
+  --level 1|2                      1 = lossless (default, always on), 2 = LLM-destined
+                                   (--level 2 implies --reader llm unless reader given)
+  -i, --in-place                   rewrite FILE in place (refuses on empty output)
+  --reader human|llm               who consumes the output (default: config or human)
   --model "NAME"                   model to call (default Sonnet 4.6 Thinking)
-  --min-reduction N                bump neutral→aggressive if reduction < N% (llm reader only)
-  --lexicon FILE                   pre-declared abbreviations to use without declaration
-  --emit-lexicon FILE              append abbreviations coined in this run
-  --stats                          print token stats to stderr (default: on via config)
-  --force                          allow aggressive tier for human readers (unvalidated)
+  --min-reduction N                integer %; bump level 1→2 if under N (llm reader only)
+  --lexicon FILE                   pre-declared abbreviations (error if unreadable)
+  --emit-lexicon FILE              append abbreviations coined in this run (deduped)
+  --json                           stats as JSON on stderr instead of text
+  --stats / --no-stats             stats line on stderr (default: on)
+  --print-config                   show resolved config and exit (no model call)
+  --force                          allow level 2 for human readers (recall ~0.80)
+  --tier neutral|aggressive|auto   advanced — --level sets this; prefer --level
+
+stats note: live counts are characters (proxy), not the validated token metric.
+exit codes: 0 ok · 1 usage/io/model error · 2 gate refusal (level 2 for a human
+reader — use --reader llm, or --force only on explicit user request)
 ```
 
-- **`neutral` tier (default, human-safe):** two-pass wording-only rewrite. This is v3 above — judged recall 1.000, 10/10 equivalent.
-- **`aggressive` tier (gated to `--reader llm`):** v2-grade content-thinning, measured 48.6% token reduction on a 5-document corpus. Validated with a downstream-task battery — 40 factual questions generated from the source documents, answered by a consumer model from compressed-only vs. full context, graded against reference answers by a separate judge model — scoring **40/40 in both conditions** (parity; pre-registered criterion of ≤5pp accuracy drop passed). Caveat: 100% in both arms is a ceiling effect — it confirms parity but can't rule out a small deficit a harder battery would catch. The human-reader gate is unchanged: aggressive tier still refuses for human readers unless `--force`, since human-facing claim recall (~0.80) remains below the bar for unattended use.
-- **`--min-reduction N`:** adaptive escalation — if the neutral pass undershoots N% and the reader is an LLM, automatically re-runs at aggressive tier.
-- **`--lexicon` / `--emit-lexicon`:** persist coined abbreviations across calls so a session-level lexicon doesn't reset every invocation.
+- **Level 1 (default, human-safe):** two-pass wording-only rewrite (v3 above) — judged recall 1.000, 10/10 equivalent.
+- **Level 2 (gated to `--reader llm`):** v2-grade content-thinning, measured 48.6% token reduction. Validated with a downstream-task battery — 40 factual questions generated from the source documents, answered by a consumer model from compressed-only vs. full context, graded against reference answers by a separate judge model — scoring **40/40 in both conditions** (parity; pre-registered criterion of ≤5pp accuracy drop passed). Caveat: 100% in both arms is a ceiling effect — it confirms parity but can't rule out a small deficit a harder battery would catch. The human-reader gate is unchanged: level 2 refuses for human readers unless `--force`, since human-facing claim recall (~0.80) remains below the bar for unattended use.
+- **`-i / --in-place`:** rewrite the input file in place. Safe: refuses on empty model output, so a model failure never destroys the original. Prevents the `dslc FILE > FILE` truncation footgun.
+- **`--min-reduction N`:** adaptive escalation — if the level 1 pass undershoots N% and the reader is an LLM, automatically re-runs at level 2.
+- **`--lexicon` / `--emit-lexicon`:** persist coined abbreviations across calls; harvest dedupes against existing entries.
+- **`--json`:** stats line as JSON (`{"tier":"neutral","reader":"human","orig_chars":9463,"out_chars":9234,"reduction_pct":2,...}`) for machine relay.
 
 ## Lean proofs
 
