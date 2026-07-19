@@ -18,6 +18,7 @@ JSON=0
 FORCE=0
 IN_PLACE=0
 PRINT_CONFIG=0
+NORMALIZE=1
 INPUT=""
 LEVEL=""
 LEVEL_EXPLICIT=0
@@ -41,6 +42,9 @@ usage: dslc [options] [FILE]           (reads stdin if no FILE)
   --emit-lexicon FILE              append abbreviations coined in this run (deduped)
   --json                           stats as JSON on stderr instead of text
   --stats / --no-stats             stats line on stderr (default: on)
+  --no-normalize                   keep ∴ ∵ ↔ ∃ ∀ symbols (default: rewrite to
+                                   words — proved token-negative; disable for
+                                   docs that MENTION the symbols rather than use them)
   --print-config                   show resolved config and exit (no model call)
   --force                          allow level 2 for human readers (recall ~0.80)
   --tier neutral|aggressive|auto   advanced — --level sets this; prefer --level
@@ -64,7 +68,7 @@ if [[ -r "$CONFIG" ]]; then
     if [[ "$v" == \"*\" && "$v" == *\" ]]; then v="${v#\"}"; v="${v%\"}"; fi
     if [[ "$v" == \'*\' && "$v" == *\' ]]; then v="${v#\'}"; v="${v%\'}"; fi
     case "$k" in
-      LEVEL|TIER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS) printf -v "$k" '%s' "$v";;
+      LEVEL|TIER|MODEL|MIN_REDUCTION|LEXICON_FILE|EMIT_LEXICON|STATS|NORMALIZE) printf -v "$k" '%s' "$v";;
       READER) READER="$v"; READER_SOURCE="config";;
     esac
   done < "$CONFIG"
@@ -82,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --lexicon) LEXICON_FILE="$2"; shift 2;;
     --emit-lexicon) EMIT_LEXICON="$2"; shift 2;;
     -i|--in-place) IN_PLACE=1; shift;;
+    --no-normalize) NORMALIZE=0; shift;;
     --json) JSON=1; shift;;
     --stats) STATS=1; shift;;
     --no-stats) STATS=0; shift;;
@@ -127,6 +132,25 @@ else
 fi
 [[ -n "$TEXT" ]] || { echo "dslc: empty input" >&2; exit 1; }
 
+# Symbol normalization (symbol_negative theorem): ∴ ∵ ↔ ∃ ∀ cost 2 BPE tokens
+# vs 1 for their word forms — every replacement is a guaranteed, deterministic
+# saving, no model call involved. Off via --no-normalize for docs that MENTION
+# the symbols rather than use them as connectives.
+SYM_SUBS=0
+if [[ "$NORMALIZE" == "1" ]]; then
+  for sym in "∴" "∵" "↔" "∃" "∀"; do
+    n=$({ grep -o "$sym" <<<"$TEXT" || true; } | wc -l | tr -d ' ')
+    SYM_SUBS=$((SYM_SUBS + n))
+  done
+  if (( SYM_SUBS > 0 )); then
+    TEXT="${TEXT//∴/therefore}"
+    TEXT="${TEXT//∵/because}"
+    TEXT="${TEXT//↔/iff}"
+    TEXT="${TEXT//∃/there exists}"
+    TEXT="${TEXT//∀/for all}"
+  fi
+fi
+
 if [[ "$TIER" == "auto" ]]; then
   if [[ "$READER" == "llm" ]]; then TIER="aggressive"; else TIER="neutral"; fi
 fi
@@ -137,13 +161,30 @@ if [[ "$TIER" == "aggressive" && "$READER" == "human" && $FORCE -ne 1 ]]; then
   exit 2
 fi
 
+# Break-even seed filtering (savings_pos_iff): a seeded entry only pays when
+# its term recurs in THIS input — measured: blind seeding cost 5pp. Seed only
+# entries whose full term occurs ≥2× (case-insensitive) in the input.
 LEX_SEED=""
+SEEDED=0
+SEED_SKIPPED=0
 if [[ -n "$LEXICON_FILE" ]]; then
   [[ -r "$LEXICON_FILE" ]] || { echo "dslc: cannot read lexicon file $LEXICON_FILE" >&2; exit 1; }
-  LEX_SEED="PRE-DECLARED ABBREVIATIONS (use directly, no declaration needed):
-$(cat "$LEXICON_FILE")
-
+  seed_lines=""
+  while IFS='=' read -r ab term; do
+    [[ -n "$ab" && -n "$term" ]] || continue
+    occ=$({ grep -oiF "$term" <<<"$TEXT" || true; } | wc -l | tr -d ' ')
+    if (( occ >= 2 )); then
+      seed_lines+="${ab}=${term}"$'\n'
+      SEEDED=$((SEEDED + 1))
+    else
+      SEED_SKIPPED=$((SEED_SKIPPED + 1))
+    fi
+  done < "$LEXICON_FILE"
+  if [[ -n "$seed_lines" ]]; then
+    LEX_SEED="PRE-DECLARED ABBREVIATIONS (use directly, no declaration needed):
+${seed_lines}
 "
+  fi
 fi
 
 # Coin thresholds from dynamic_lexicon_savings.lean: coin iff (k-2)(l-a) > a+d.
@@ -231,16 +272,47 @@ else
 fi
 
 if [[ -n "$EMIT_LEXICON" ]]; then
-  # Harvest `full term [=AB]` declarations: strip markdown emphasis first,
-  # allow digits and punctuation inside terms, dedupe against existing entries.
-  harvested="$(printf '%s\n' "$OUT" \
-    | sed -E 's/\*\*|__|`//g' \
-    | grep -oE "[[:alnum:]][[:alnum:] ./+'-]* \[=[[:alnum:]]+\]" \
-    | sed -E 's/^(.*) \[=(.*)\]$/\2=\1/' || true)"
-  if [[ -n "$harvested" ]]; then
-    { [[ -r "$EMIT_LEXICON" ]] && cat "$EMIT_LEXICON"; printf '%s\n' "$harvested"; } \
-      | awk -F= '!seen[$1]++' > "${EMIT_LEXICON}.tmp" && mv "${EMIT_LEXICON}.tmp" "$EMIT_LEXICON"
-  fi
+  # Harvest `full term [=AB]` declarations, validated against the math:
+  # - initials alignment trims over-captures ("decomposes into leader election
+  #   [=LE]" → "leader election") by keeping the shortest trailing word run
+  #   whose initials spell AB;
+  # - coin_futile check drops entries whose term is not strictly longer;
+  # - dedupe against existing entries (first writer wins).
+  DSLC_OUT="$OUT" DSLC_LEXFILE="$EMIT_LEXICON" python3 - <<'HARVEST_EOF' || true
+import os, re
+out = os.environ["DSLC_OUT"]
+lexfile = os.environ["DSLC_LEXFILE"]
+clean = re.sub(r'\*\*|__|`', '', out)
+entries = {}
+if os.path.exists(lexfile):
+    for line in open(lexfile):
+        if '=' in line:
+            ab, term = line.rstrip('\n').split('=', 1)
+            entries.setdefault(ab, term)
+for m in re.finditer(r'([^\n\[\]]{1,120}?) \[=([A-Za-z0-9]{1,8})\]', clean):
+    raw_term, ab = m.group(1).strip(), m.group(2)
+    words = [w for w in re.split(r'[\s]+', raw_term) if w]
+    # initials alignment: shortest trailing word run spelling AB (hyphen-aware)
+    term = None
+    for start in range(len(words)):
+        cand = words[start:]
+        initials = ''.join(p[0] for w in cand for p in re.split(r'-', w) if p)
+        if initials.lower() == ab.lower():
+            term = ' '.join(cand)
+            break
+    if term is None:
+        # unalignable: keep only if short AND a clean term (no sentence debris)
+        cand = ' '.join(words)
+        if len(words) <= 4 and re.fullmatch(r"[\w][\w .+'/-]*", cand, re.UNICODE):
+            term = cand
+    if term is None or len(term) <= len(ab):                 # coin_futile (char proxy)
+        continue
+    entries.setdefault(ab, term)
+if entries:
+    with open(lexfile, 'w') as f:
+        for ab, term in entries.items():
+            f.write(f"{ab}={term}\n")
+HARVEST_EOF
 fi
 
 if [[ $IN_PLACE -eq 1 ]]; then
@@ -256,11 +328,15 @@ if [[ "$STATS" == "1" ]]; then
   [[ "$TIER" == "aggressive" && "$READER_SOURCE" == "config" ]] && reader_label="llm(from config!)"
   [[ "$READER_SOURCE" == "env" ]] && reader_label="${READER}(from env)"
   if [[ $JSON -eq 1 ]]; then
-    printf 'dslc: {"tier":"%s","reader":"%s","reader_source":"%s","orig_chars":%d,"out_chars":%d,"reduction_pct":%d,"escalated":%s,"in_place":%s}\n' \
-      "$tier_label" "$READER" "$READER_SOURCE" "$orig_c" "$out_c" "$red" \
+    printf 'dslc: {"tier":"%s","reader":"%s","reader_source":"%s","orig_chars":%d,"out_chars":%d,"est_tokens_orig":%d,"est_tokens_out":%d,"reduction_pct":%d,"sym_normalized":%d,"lex_seeded":%d,"lex_skipped":%d,"escalated":%s,"in_place":%s}\n' \
+      "$tier_label" "$READER" "$READER_SOURCE" "$orig_c" "$out_c" $((orig_c / 4)) $((out_c / 4)) "$red" \
+      "$SYM_SUBS" "$SEEDED" "$SEED_SKIPPED" \
       "$([[ $ESCALATED -eq 1 ]] && echo true || echo false)" \
       "$([[ $IN_PLACE -eq 1 ]] && echo true || echo false)" >&2
   else
-    echo "dslc: tier=${tier_label} reader=${reader_label} ${orig_c}→${out_c} chars (${red}% saved)" >&2
+    extra=""
+    (( SYM_SUBS > 0 )) && extra+=" sym_norm=${SYM_SUBS}"
+    (( SEEDED + SEED_SKIPPED > 0 )) && extra+=" lex=${SEEDED}seeded/${SEED_SKIPPED}skipped"
+    echo "dslc: tier=${tier_label} reader=${reader_label} ${orig_c}→${out_c} chars (${red}% saved)${extra}" >&2
   fi
 fi
